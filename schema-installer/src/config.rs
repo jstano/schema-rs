@@ -10,6 +10,8 @@ pub struct SchemaInstallerConfig {
     pub boolean_mode: BooleanMode,
     pub foreign_key_mode: ForeignKeyMode,
     pub trust_server_certificate: bool,
+    /// Opt-in: also create an index on the referencing columns of each foreign key.
+    pub index_foreign_keys: bool,
 }
 
 pub struct SchemaInstallerConfigBuilder {
@@ -19,6 +21,7 @@ pub struct SchemaInstallerConfigBuilder {
     boolean_mode: BooleanMode,
     foreign_key_mode: ForeignKeyMode,
     trust_server_certificate: bool,
+    index_foreign_keys: bool,
 }
 
 impl SchemaInstallerConfigBuilder {
@@ -30,6 +33,7 @@ impl SchemaInstallerConfigBuilder {
             boolean_mode: BooleanMode::Native,
             foreign_key_mode: ForeignKeyMode::Relations,
             trust_server_certificate: false,
+            index_foreign_keys: false,
         }
     }
 
@@ -64,6 +68,13 @@ impl SchemaInstallerConfigBuilder {
         self
     }
 
+    /// Create an index on the referencing columns of each foreign key that no existing key
+    /// or index already covers (off by default).
+    pub fn index_foreign_keys(mut self, index: bool) -> Self {
+        self.index_foreign_keys = index;
+        self
+    }
+
     pub fn build(self) -> Result<SchemaInstallerConfig, SchemaInstallerError> {
         let database_type = self.database_type.ok_or_else(|| {
             SchemaInstallerError::InvalidConfiguration("database_type required".to_string())
@@ -87,6 +98,7 @@ impl SchemaInstallerConfigBuilder {
             boolean_mode: self.boolean_mode,
             foreign_key_mode: self.foreign_key_mode,
             trust_server_certificate: self.trust_server_certificate,
+            index_foreign_keys: self.index_foreign_keys,
         })
     }
 }

@@ -61,6 +61,10 @@ impl Schema {
         &self.tables
     }
 
+    pub fn tables_mut(&mut self) -> &mut [Table] {
+        &mut self.tables
+    }
+
     pub fn get_table(&self, name: &str) -> &Table {
         let idx = self.table_index(name);
         &self.tables[idx]

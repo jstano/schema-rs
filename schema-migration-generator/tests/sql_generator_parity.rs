@@ -295,6 +295,7 @@ fn real_create_table_type(database_type: DatabaseType, model: DatabaseModel) -> 
         emit_postgres_extensions: false,
         extension_check_user: None,
         target_sqlserver_version: 0,
+        index_foreign_keys: false,
     };
     generator_type.generate(options);
     extract_type_token(&buffer.contents())
@@ -454,6 +455,7 @@ fn real_create_table_default(database_type: DatabaseType, model: DatabaseModel) 
         emit_postgres_extensions: false,
         extension_check_user: None,
         target_sqlserver_version: 0,
+        index_foreign_keys: false,
     };
     generator_type.generate(options);
     extract_default_token(&buffer.contents())

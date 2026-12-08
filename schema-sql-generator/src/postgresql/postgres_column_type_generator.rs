@@ -58,11 +58,7 @@ impl ColumnTypeGenerator for PostgresColumnTypeGenerator {
     }
 
     fn uuid_default_value_sql(&self, _schema: &Schema) -> String {
-        if self.context.settings().target_postgres_version() >= 18 {
-            "uuidv7()".to_string()
-        } else {
-            "generate_uuid()".to_string()
-        }
+        "uuidv7()".to_string()
     }
 
     fn array_sql(&self, column: &Column) -> String {
@@ -208,6 +204,19 @@ mod tests {
         assert_type_with_length(ColumnType::Char, 1, "char(1)");
         assert_type(ColumnType::Json, "jsonb");
         assert_type(ColumnType::Uuid, "uuid");
+    }
+
+    #[test]
+    fn uuid_default_is_uuidv7() {
+        let schema = SchemaBuilder::new(None::<&str>).build();
+        let model = DatabaseModel::new(
+            BooleanMode::Native,
+            ForeignKeyMode::Relations,
+            vec![schema.clone()],
+        );
+        let (ctx, _) = make_context(model);
+        let generator = PostgresColumnTypeGenerator::new(ctx);
+        assert_eq!(generator.uuid_default_value_sql(&schema), "uuidv7()");
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::model::column::Column;
 use crate::model::column_type::ColumnType;
 use crate::model::constraint::Constraint;
 use crate::model::initial_data::InitialData;
-use crate::model::key::Key;
+use crate::model::key::{Key, KeyColumn};
 use crate::model::relation::Relation;
 use crate::model::trigger::Trigger;
 use crate::model::types::{BooleanMode, DatabaseType, KeyType, LockEscalation, TableOption};
@@ -188,6 +188,54 @@ impl Table {
 
     pub fn fully_qualified_table_name(&self, database_type: DatabaseType) -> String {
         database_type.qualified_name(self.schema_name(), self.name())
+    }
+
+    /// The indexes needed on the referencing side of this table's foreign keys, which no
+    /// supported database creates on its own: one per distinct set of referencing columns,
+    /// skipping any already covered as the leading columns of the primary key, a unique key
+    /// or an unfiltered index (or by an earlier entry in the result). Relations that create
+    /// no constraint (`DoNothing`) need none. Empty once these have been added with
+    /// [`Table::add_index`], so applying it twice is harmless.
+    pub fn foreign_key_indexes(&self) -> Vec<Key> {
+        let covers = |key: &Key, columns: &[String]| {
+            key.filter().is_none()
+                && key.columns().len() >= columns.len()
+                && key
+                    .columns()
+                    .iter()
+                    .zip(columns)
+                    .all(|(key_column, column)| key_column.name().eq_ignore_ascii_case(column))
+        };
+
+        let mut indexes: Vec<Key> = Vec::new();
+        for relation in self
+            .relations
+            .iter()
+            .filter(|relation| relation.creates_foreign_key_constraint())
+        {
+            let columns: Vec<String> = relation
+                .column_pairs()
+                .iter()
+                .map(|(from, _)| from.clone())
+                .collect();
+            let already_covered = self
+                .keys
+                .iter()
+                .chain(&self.indexes)
+                .chain(&indexes)
+                .any(|key| covers(key, &columns));
+            if !already_covered {
+                indexes.push(Key::new(
+                    KeyType::Index,
+                    columns.iter().map(KeyColumn::new).collect(),
+                ));
+            }
+        }
+        indexes
+    }
+
+    pub fn add_index(&mut self, index: Key) {
+        self.indexes.push(index);
     }
 
     pub fn add_reverse_relation(&mut self, relation: Relation) {

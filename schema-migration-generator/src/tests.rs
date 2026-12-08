@@ -3318,3 +3318,105 @@ fn portable_constraint_is_added_and_dropped_on_every_database() {
         assert!(sql.contains("ck_old"), "{database_type:?}: {sql}");
     }
 }
+
+/// `--index-foreign-keys` makes the diff see foreign key indexes as ordinary indexes (the
+/// model grows them on *both* sides), so adding a relation adds its index in every dialect
+/// and a relation present on both sides produces no index churn.
+mod index_foreign_keys {
+    use super::*;
+
+    fn customers() -> schema_model::model::table::Table {
+        TableBuilder::new(None::<&str>, "customers")
+            .add_column(
+                ColumnBuilder::new(None::<&str>, "id", ColumnType::Int)
+                    .required(true)
+                    .build(),
+            )
+            .add_key(Key::new(KeyType::Primary, vec![KeyColumn::new("id")]))
+            .build()
+    }
+
+    fn orders(with_relation: bool) -> schema_model::model::table::Table {
+        let mut builder = TableBuilder::new(None::<&str>, "orders")
+            .add_column(
+                ColumnBuilder::new(None::<&str>, "id", ColumnType::Int)
+                    .required(true)
+                    .build(),
+            )
+            .add_column(
+                ColumnBuilder::new(None::<&str>, "customer_id", ColumnType::Int)
+                    .required(true)
+                    .build(),
+            )
+            .add_key(Key::new(KeyType::Primary, vec![KeyColumn::new("id")]));
+        if with_relation {
+            builder = builder.add_relation(Relation::new(
+                "customers",
+                "id",
+                "orders",
+                "customer_id",
+                RelationType::Cascade,
+                false,
+            ));
+        }
+        builder.build()
+    }
+
+    fn model(with_relation: bool, index_foreign_keys: bool) -> DatabaseModel {
+        let schema = SchemaBuilder::new(None::<&str>)
+            .add_table(customers())
+            .add_table(orders(with_relation))
+            .build();
+        let mut model =
+            DatabaseModel::new(BooleanMode::Native, ForeignKeyMode::Relations, vec![schema]);
+        if index_foreign_keys {
+            model.add_foreign_key_indexes();
+        }
+        model
+    }
+
+    fn migrate(database_type: DatabaseType, old: &DatabaseModel, new: &DatabaseModel) -> String {
+        let change_set = SchemaDiffEngine::diff(&old.schemas()[0], &new.schemas()[0]);
+        let mut output = Vec::new();
+        create_generator(database_type)
+            .generate(&change_set, new, &mut output)
+            .unwrap();
+        String::from_utf8(output).unwrap()
+    }
+
+    const DIALECTS: [DatabaseType; 3] = [
+        DatabaseType::Postgresql,
+        DatabaseType::SqlServer,
+        DatabaseType::Sqlite,
+    ];
+
+    #[test]
+    fn adding_a_relation_adds_its_index() {
+        for database_type in DIALECTS {
+            let sql = migrate(database_type, &model(false, true), &model(true, true));
+            let expected = index_name(database_type, "orders", 1);
+            assert!(
+                sql.contains(&format!("index if not exists {expected} on"))
+                    || sql.contains(&format!("index {expected} on")),
+                "{database_type:?}: {sql}"
+            );
+            assert!(sql.contains("(customer_id)"), "{database_type:?}: {sql}");
+        }
+    }
+
+    #[test]
+    fn adds_no_index_unless_enabled() {
+        for database_type in DIALECTS {
+            let sql = migrate(database_type, &model(false, false), &model(true, false));
+            assert!(!sql.contains("index"), "{database_type:?}: {sql}");
+        }
+    }
+
+    #[test]
+    fn an_unchanged_relation_produces_no_index_churn() {
+        for database_type in DIALECTS {
+            let sql = migrate(database_type, &model(true, true), &model(true, true));
+            assert!(!sql.contains("index"), "{database_type:?}: {sql}");
+        }
+    }
+}

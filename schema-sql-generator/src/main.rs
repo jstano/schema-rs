@@ -74,6 +74,10 @@ fn run() -> Result<(), String> {
             .long("extension-check-user")
             .value_name("USER")
             .help("Postgres role to check for superuser privilege in the create-extension block (default: CURRENT_USER)"))
+        .arg(Arg::new("index-foreign-keys")
+            .long("index-foreign-keys")
+            .action(ArgAction::SetTrue)
+            .help("Emit an index on the referencing columns of each foreign key not already covered by a key or index"))
         .arg(Arg::new("output-file")
             .long("output-file")
             .value_name("FILE")
@@ -185,6 +189,7 @@ fn run() -> Result<(), String> {
         emit_postgres_extensions: !arguments.get_flag("no-postgres-extensions"),
         extension_check_user: arguments.get_one::<String>("extension-check-user").cloned(),
         target_sqlserver_version,
+        index_foreign_keys: arguments.get_flag("index-foreign-keys"),
     };
 
     generator_type.generate(options);

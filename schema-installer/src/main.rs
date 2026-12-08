@@ -46,6 +46,13 @@ struct Args {
         help = "SQL Server only: trust the server certificate without verification (for self-signed certs)"
     )]
     trust_server_certificate: bool,
+
+    #[arg(
+        long,
+        global = true,
+        help = "When installing a schema, also index the referencing columns of each foreign key"
+    )]
+    index_foreign_keys: bool,
 }
 
 #[derive(Subcommand, Debug)]
@@ -144,6 +151,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .boolean_mode(boolean_mode)
                 .foreign_key_mode(foreign_key_mode)
                 .trust_server_certificate(args.trust_server_certificate)
+                .index_foreign_keys(args.index_foreign_keys)
                 .build()?;
 
             let source = Box::new(DirectoryMigrationSource {
@@ -165,6 +173,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .boolean_mode(boolean_mode)
                 .foreign_key_mode(foreign_key_mode)
                 .trust_server_certificate(args.trust_server_certificate)
+                .index_foreign_keys(args.index_foreign_keys)
                 .build()?;
 
             let source = Box::new(DirectoryMigrationSource {
@@ -179,6 +188,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .boolean_mode(boolean_mode)
                 .foreign_key_mode(foreign_key_mode)
                 .trust_server_certificate(args.trust_server_certificate)
+                .index_foreign_keys(args.index_foreign_keys)
                 .build()?;
 
             let source = Box::new(DirectoryMigrationSource {
@@ -193,6 +203,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .boolean_mode(boolean_mode)
                 .foreign_key_mode(foreign_key_mode)
                 .trust_server_certificate(args.trust_server_certificate)
+                .index_foreign_keys(args.index_foreign_keys)
                 .build()?;
 
             let source = Box::new(DirectoryMigrationSource {
@@ -207,6 +218,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .boolean_mode(boolean_mode)
                 .foreign_key_mode(foreign_key_mode)
                 .trust_server_certificate(args.trust_server_certificate)
+                .index_foreign_keys(args.index_foreign_keys)
                 .build()?;
 
             let source = Box::new(DirectoryMigrationSource {
@@ -232,6 +244,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .boolean_mode(boolean_mode)
                 .foreign_key_mode(foreign_key_mode)
                 .trust_server_certificate(args.trust_server_certificate)
+                .index_foreign_keys(args.index_foreign_keys)
                 .build()?;
 
             let source = Box::new(DirectoryMigrationSource {
@@ -251,6 +264,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .boolean_mode(boolean_mode)
                 .foreign_key_mode(foreign_key_mode)
                 .trust_server_certificate(args.trust_server_certificate)
+                .index_foreign_keys(args.index_foreign_keys)
                 .build()?;
 
             match (&baseline_version, &migrations_dir) {

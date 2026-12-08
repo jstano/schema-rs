@@ -1,27 +1,29 @@
 create schema if not exists test;
 
-create or replace function generate_uuid() returns uuid language plpgsql volatile parallel unsafe as $$
-declare
-   -- The current UNIX timestamp in milliseconds
-   unix_time_ms CONSTANT bigint NOT NULL DEFAULT (extract(epoch FROM clock_timestamp()) * 1000)::bigint;
+create or replace function uuidv7() returns uuid language sql volatile parallel safe as $$
+   -- The low 6 bytes (48 bits) of the UNIX timestamp in milliseconds replace the first 6 bytes of a random
+   -- v4 uuid (which already carries the RFC 4122 variant); byte 6 gets the version nibble 0111 (UUID v7)
+   select encode(
+      set_byte(
+         overlay(
+            uuid_send(gen_random_uuid())
+            placing substring(int8send(floor(extract(epoch from clock_timestamp()) * 1000)::bigint) from 3)
+            from 1 for 6
+         ),
+         6,
+         (get_byte(uuid_send(gen_random_uuid()), 6) & 15) | 112
+      ),
+      'hex'
+   )::uuid;
+$$;
 
-   -- The buffer used to create the UUID: the low 6 bytes (48 bits) of the timestamp, followed by 10 random bytes
-   buffer bytea not null default substring(int8send(unix_time_ms) from 3) || gen_random_bytes(10);
-begin
-   -- Set the version nibble of byte 6 to 0111 (UUID v7), keeping the last 4 bits unchanged
-   buffer = set_byte(buffer, 6, (get_byte(buffer, 6) & 15) | 112);
-
-   -- Set the top 2 bits of byte 8 to 10 (the UUID variant specified in RFC 4122), keeping the last 6 bits unchanged
-   buffer = set_byte(buffer, 8, (get_byte(buffer, 8) & 63) | 128);
-
-   return encode(buffer, 'hex')::uuid;
-end
+create or replace function generate_uuid() returns uuid language sql volatile parallel safe as $$
+   select uuidv7();
 $$;
 
 do $$
 begin
    if (select usesuper from pg_user where usename = CURRENT_USER) then
-      create extension if not exists "pgcrypto";
       create extension if not exists "citext";
       create extension if not exists "btree_gist";
    else
@@ -223,6 +225,18 @@ alter table test.Unit add constraint fk_unit1 foreign key (PropertyID) reference
 /* public.parenttable_delete */
 create or replace function public.parenttable_delete() returns trigger as $BODY$
 begin
+   update public.ParentTableAggregation as dest set
+      CountOfData = coalesce(dest.CountOfData, 0) - agg.CountOfData,
+      SumOfData = coalesce(dest.SumOfData, 0) - agg.SumOfData,
+      timestamp = now()
+   from (select cast(Extra as date) as Extra, Source1 as Destination1, Source2 as Destination2, 1 as CountOfData, coalesce(Name, 0) as SumOfData from (select old.*) as src where (criteria)) as agg
+   where dest.Destination1 = agg.Destination1 and dest.Destination2 = agg.Destination2 and dest.Extra = agg.Extra;
+   update public.ParentTableAggregation2 as dest set
+      CountOfData = coalesce(dest.CountOfData, 0) - agg.CountOfData,
+      SumOfData = coalesce(dest.SumOfData, 0) - agg.SumOfData,
+      timestamp = now()
+   from (select cast(Extra as date) as Extra, Source1 as Destination1, Source2 as Destination2, 1 as CountOfData, coalesce(Name, 0) as SumOfData from (select old.*) as src) as agg
+   where dest.Destination1 = agg.Destination1 and dest.Destination2 = agg.Destination2 and dest.Extra = agg.Extra;
 delete from pgsql
    return null;
 end;
@@ -235,6 +249,44 @@ create trigger parenttable_delete after delete on public.ParentTable
 /* public.parenttable_update */
 create or replace function public.parenttable_update() returns trigger as $BODY$
 begin
+   if tg_op = 'UPDATE' then
+      update public.ParentTableAggregation as dest set
+         CountOfData = coalesce(dest.CountOfData, 0) - agg.CountOfData,
+         SumOfData = coalesce(dest.SumOfData, 0) - agg.SumOfData,
+         timestamp = now()
+      from (select cast(Extra as date) as Extra, Source1 as Destination1, Source2 as Destination2, 1 as CountOfData, coalesce(Name, 0) as SumOfData from (select old.*) as src where (criteria)) as agg
+      where dest.Destination1 = agg.Destination1 and dest.Destination2 = agg.Destination2 and dest.Extra = agg.Extra;
+   end if;
+   insert into public.ParentTableAggregation as dest (timestamp, Extra, Destination1, Destination2, CountOfData, SumOfData)
+   select now(), agg.Extra, agg.Destination1, agg.Destination2, agg.CountOfData, agg.SumOfData from (select cast(Extra as date) as Extra, Source1 as Destination1, Source2 as Destination2, 1 as CountOfData, coalesce(Name, 0) as SumOfData from (select new.*) as src where (criteria)) as agg where true
+   on conflict (Destination1, Destination2, Extra) do update set
+      CountOfData = coalesce(dest.CountOfData, 0) + excluded.CountOfData,
+      SumOfData = coalesce(dest.SumOfData, 0) + excluded.SumOfData,
+      timestamp = excluded.timestamp;
+   if tg_op = 'INSERT' then
+      insert into public.ParentTableAggregation2 as dest (timestamp, Extra, Destination1, Destination2, CountOfData, SumOfData)
+      select now(), agg.Extra, agg.Destination1, agg.Destination2, agg.CountOfData, agg.SumOfData from (select cast(Extra as date) as Extra, Source1 as Destination1, Source2 as Destination2, 1 as CountOfData, coalesce(Name, 0) as SumOfData from (select new.*) as src) as agg where true
+      on conflict (Destination1, Destination2, Extra) do update set
+         CountOfData = coalesce(dest.CountOfData, 0) + excluded.CountOfData,
+         SumOfData = coalesce(dest.SumOfData, 0) + excluded.SumOfData,
+         timestamp = excluded.timestamp;
+   elsif new.Name is distinct from old.Name
+         or new.SourceDerivedFrom1 is distinct from old.SourceDerivedFrom1
+         or new.SourceDerivedFrom2 is distinct from old.SourceDerivedFrom2
+         or new.Extra is distinct from old.Extra then
+      update public.ParentTableAggregation2 as dest set
+         CountOfData = coalesce(dest.CountOfData, 0) - agg.CountOfData,
+         SumOfData = coalesce(dest.SumOfData, 0) - agg.SumOfData,
+         timestamp = now()
+      from (select cast(Extra as date) as Extra, Source1 as Destination1, Source2 as Destination2, 1 as CountOfData, coalesce(Name, 0) as SumOfData from (select old.*) as src) as agg
+      where dest.Destination1 = agg.Destination1 and dest.Destination2 = agg.Destination2 and dest.Extra = agg.Extra;
+      insert into public.ParentTableAggregation2 as dest (timestamp, Extra, Destination1, Destination2, CountOfData, SumOfData)
+      select now(), agg.Extra, agg.Destination1, agg.Destination2, agg.CountOfData, agg.SumOfData from (select cast(Extra as date) as Extra, Source1 as Destination1, Source2 as Destination2, 1 as CountOfData, coalesce(Name, 0) as SumOfData from (select new.*) as src) as agg where true
+      on conflict (Destination1, Destination2, Extra) do update set
+         CountOfData = coalesce(dest.CountOfData, 0) + excluded.CountOfData,
+         SumOfData = coalesce(dest.SumOfData, 0) + excluded.SumOfData,
+         timestamp = excluded.timestamp;
+   end if;
 update pgsql
    return new;
 end;

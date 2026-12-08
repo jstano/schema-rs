@@ -6,7 +6,7 @@ use sqlx::PgPool;
 
 /// The uuid generator that `schema-sql-generator` emits in its PostgreSQL header. Round-tripping
 /// it would make the regenerated script define it twice, so it is left to the generator.
-const GENERATED_UUID_FUNCTION: &str = "generate_uuid";
+const GENERATED_UUID_FUNCTIONS: [&str; 2] = ["generate_uuid", "uuidv7"];
 
 /// Plain functions and procedures of `db_schema`, as `create or replace ...` statements.
 /// Aggregates and window functions are skipped (`pg_get_functiondef` rejects aggregates and the
@@ -40,7 +40,7 @@ pub async fn list_routines(
             .to_string();
         if kind == "p" {
             procedures.push(Procedure::new(None, name, DatabaseType::Postgresql, sql));
-        } else if name == GENERATED_UUID_FUNCTION {
+        } else if GENERATED_UUID_FUNCTIONS.contains(&name.as_str()) {
             eprintln!(
                 "note: function {name} is created by the PostgreSQL generator itself -- not exporting it"
             );

@@ -37,28 +37,36 @@ impl PostgresGenerator {
         }
     }
 
-    fn create_uuid_generator_function(&self) {
+    /// Uuid columns default to `uuidv7()` on every version. Before PostgreSQL 18 a polyfill is
+    /// emitted here (uses core `gen_random_uuid()`, so no pgcrypto); from 18 on the built-in is
+    /// used. `generate_uuid()` is always emitted as a backwards-compatible alias for `uuidv7()`,
+    /// for existing databases and scripts that still reference it.
+    fn create_uuid_functions(&self) {
         let separator = self.context.settings().statement_separator().to_string();
+        let needs_polyfill = self.context.settings().target_postgres_version() < 18;
 
         self.context.with_writer(|writer| {
-            sql_println!(writer, "create or replace function generate_uuid() returns uuid language plpgsql volatile parallel unsafe as $$");
-            sql_println!(writer, "declare");
-            sql_println!(writer, "   -- The current UNIX timestamp in milliseconds");
-            sql_println!(writer, "   unix_time_ms CONSTANT bigint NOT NULL DEFAULT (extract(epoch FROM clock_timestamp()) * 1000)::bigint;");
-            sql_println!(writer, "");
-            sql_println!(writer, "   -- The buffer used to create the UUID: the low 6 bytes (48 bits) of the timestamp, followed by 10 random bytes");
-            sql_println!(writer, "   buffer bytea not null default substring(int8send(unix_time_ms) from 3) || gen_random_bytes(10);");
-            sql_println!(writer, "begin");
-            sql_println!(writer, "   -- Set the version nibble of byte 6 to 0111 (UUID v7), keeping the last 4 bits unchanged");
-            sql_println!(writer, "   buffer = set_byte(buffer, 6, (get_byte(buffer, 6) & 15) | 112);");
-            sql_println!(writer, "");
-            sql_println!(writer, "   -- Set the top 2 bits of byte 8 to 10 (the UUID variant specified in RFC 4122), keeping the last 6 bits unchanged");
-            sql_println!(writer,
-                "   buffer = set_byte(buffer, 8, (get_byte(buffer, 8) & 63) | 128);",
-            );
-            sql_println!(writer, "");
-            sql_println!(writer, "   return encode(buffer, 'hex')::uuid;");
-            sql_println!(writer, "end");
+            if needs_polyfill {
+                sql_println!(writer, "create or replace function uuidv7() returns uuid language sql volatile parallel safe as $$");
+                sql_println!(writer, "   -- The low 6 bytes (48 bits) of the UNIX timestamp in milliseconds replace the first 6 bytes of a random");
+                sql_println!(writer, "   -- v4 uuid (which already carries the RFC 4122 variant); byte 6 gets the version nibble 0111 (UUID v7)");
+                sql_println!(writer, "   select encode(");
+                sql_println!(writer, "      set_byte(");
+                sql_println!(writer, "         overlay(");
+                sql_println!(writer, "            uuid_send(gen_random_uuid())");
+                sql_println!(writer, "            placing substring(int8send(floor(extract(epoch from clock_timestamp()) * 1000)::bigint) from 3)");
+                sql_println!(writer, "            from 1 for 6");
+                sql_println!(writer, "         ),");
+                sql_println!(writer, "         6,");
+                sql_println!(writer, "         (get_byte(uuid_send(gen_random_uuid()), 6) & 15) | 112");
+                sql_println!(writer, "      ),");
+                sql_println!(writer, "      'hex'");
+                sql_println!(writer, "   )::uuid;");
+                sql_println!(writer, "$${}", separator);
+                sql_println!(writer, "");
+            }
+            sql_println!(writer, "create or replace function generate_uuid() returns uuid language sql volatile parallel safe as $$");
+            sql_println!(writer, "   select uuidv7();");
             sql_println!(writer, "$${}", separator);
             sql_println!(writer, "");
         });
@@ -70,20 +78,10 @@ impl PostgresGenerator {
             Some(user) => format!("'{}'", escape_sql_literal(user)),
             None => "CURRENT_USER".to_string(),
         };
-        // generate_uuid() (created below in create_uuid_generator_function, when the target
-        // version is older than 18's built-in uuidv7()) calls gen_random_bytes(), which lives
-        // in pgcrypto - not citext/btree_gist. Without this, the function creates fine (its
-        // body isn't resolved until first call) and fails on the first insert into a Uuid
-        // column with "function gen_random_bytes(integer) does not exist" (H8).
-        let needs_pgcrypto = self.context.settings().target_postgres_version() < 18;
-
         self.context.with_writer(|writer| {
             sql_println!(writer, "do $$");
             sql_println!(writer, "begin");
             sql_println!(writer, "   if (select usesuper from pg_user where usename = {}) then", check_user);
-            if needs_pgcrypto {
-                sql_println!(writer, "      create extension if not exists \"pgcrypto\";");
-            }
             sql_println!(writer, "      create extension if not exists \"citext\";");
             sql_println!(writer, "      create extension if not exists \"btree_gist\";");
             sql_println!(writer, "   else");
@@ -171,9 +169,7 @@ impl SqlGenerator for PostgresGenerator {
 
     fn output_header(&self) {
         self.create_schemas();
-        if self.context.settings().target_postgres_version() < 18 {
-            self.create_uuid_generator_function();
-        }
+        self.create_uuid_functions();
         if self.context.settings().emit_postgres_extensions() {
             self.create_extensions();
         }
@@ -259,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn output_header_includes_uuid_function_before_postgres_18() {
+    fn output_header_includes_uuidv7_polyfill_before_postgres_18() {
         let schema = SchemaBuilder::new(None::<&str>).build();
         let model =
             DatabaseModel::new(BooleanMode::Native, ForeignKeyMode::Relations, vec![schema]);
@@ -269,11 +265,14 @@ mod tests {
         generator.output_header();
 
         let output = buffer.contents();
+        assert!(output.contains("create or replace function uuidv7()"));
+        assert!(output.contains("gen_random_uuid()"));
         assert!(output.contains("create or replace function generate_uuid()"));
+        assert!(output.contains("select uuidv7();"));
     }
 
     #[test]
-    fn output_header_omits_uuid_function_on_postgres_18_and_later() {
+    fn output_header_wraps_builtin_uuidv7_on_postgres_18_and_later() {
         let schema = SchemaBuilder::new(None::<&str>).build();
         let model =
             DatabaseModel::new(BooleanMode::Native, ForeignKeyMode::Relations, vec![schema]);
@@ -283,7 +282,9 @@ mod tests {
         generator.output_header();
 
         let output = buffer.contents();
-        assert!(!output.contains("create or replace function generate_uuid()"));
+        assert!(!output.contains("create or replace function uuidv7()"));
+        assert!(output.contains("create or replace function generate_uuid()"));
+        assert!(output.contains("select uuidv7();"));
     }
 
     #[test]
@@ -387,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn output_header_includes_pgcrypto_before_postgres_18() {
+    fn output_header_omits_pgcrypto_before_postgres_18() {
         let schema = SchemaBuilder::new(None::<&str>).build();
         let model =
             DatabaseModel::new(BooleanMode::Native, ForeignKeyMode::Relations, vec![schema]);
@@ -397,7 +398,7 @@ mod tests {
         generator.output_header();
 
         let output = buffer.contents();
-        assert!(output.contains("create extension if not exists \"pgcrypto\""));
+        assert!(!output.contains("pgcrypto"));
     }
 
     #[test]

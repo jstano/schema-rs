@@ -213,8 +213,8 @@ The `schema-installer` crate provides a Flyway-style migration system.
 
 **PostgreSQL:**
 - Sequence: `SERIAL` / `BIGSERIAL`
-- UUID: Custom RFC 4122 v7 generator function emitted in `output_header()`
-- Extensions: pgcrypto (only for `target_postgres_version < 18`), citext, btree_gist (emitted in `output_header()`)
+- UUID: defaults use `uuidv7()`; for `target_postgres_version < 18` a polyfill (built on core `gen_random_uuid()`) is emitted in `output_header()`, otherwise the built-in is used. `generate_uuid()` is always emitted as a backwards-compatible alias for `uuidv7()`, and the schema XML default `generate_uuid()` maps to `uuidv7()`
+- Extensions: citext, btree_gist (emitted in `output_header()`)
 - `varchar` → `text` (or `citext` when `ignore_case = true`)
 - Array support: `type[]` syntax
 - Migration params: `$1/$2` syntax
@@ -278,12 +278,14 @@ The `schema-installer` crate provides a Flyway-style migration system.
 - `boolean_mode`: `Native` | `YesNo` | `YN`
 - `foreign_key_mode`: `None` | `Relations` | `Triggers`
 - `output_mode`: `All` | `IndexesOnly` | `TriggersOnly`
+- `index_foreign_keys`: opt-in (default false; CLI `--index-foreign-keys`) - emits an index on each foreign key's referencing columns unless a key/unfiltered index already leads with them; none of the three databases index the referencing side automatically. Skipped when `foreign_key_mode` is `None`. Implemented in `DefaultIndexGenerator::output_indexes_for_table_via`; names continue the `ix_<table>N` numbering after explicit indexes. The logic is `Table::foreign_key_indexes()` in `schema-model`; `schema-migration-generator --index-foreign-keys` calls `DatabaseModel::add_foreign_key_indexes()` on both the old and new models before diffing, so the diff treats them as ordinary indexes (it must be applied to both sides)
 
 **SchemaInstallerConfig** (in `schema-installer`):
 - `database_type`: GeneratorType (Postgres, Sqlite, SqlServer)
 - `connection_string`: Database URL
 - `schema_file`: Optional PathBuf (only needed for `install` command)
 - `boolean_mode`, `foreign_key_mode`: Same as above
+- `index_foreign_keys`: bool (default false; CLI `--index-foreign-keys`, used by `install`)
 - `trust_server_certificate`: bool (default false; SQL Server only, skips TLS cert verification; CLI `--trust-server-certificate`)
 
 **Edition:** Rust 2024

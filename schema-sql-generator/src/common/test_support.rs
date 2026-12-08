@@ -68,3 +68,20 @@ pub fn make_context_with_fk_mode(
     let writer = SqlWriter::new(options.writer.clone());
     (GeneratorContext::new(settings, writer), buffer)
 }
+
+pub fn make_context_indexing_foreign_keys(
+    model: DatabaseModel,
+    database_type: DatabaseType,
+) -> (GeneratorContext, SharedBuffer) {
+    let buffer = SharedBuffer::new();
+    let mut options = GenerateOptions::new(
+        Rc::new(model),
+        Rc::new(RefCell::new(PrintWriter::new_auto_flush(Box::new(
+            buffer.clone(),
+        )))),
+    );
+    options.index_foreign_keys = true;
+    let settings = SqlGeneratorSettings::new(database_type, &options);
+    let writer = SqlWriter::new(options.writer.clone());
+    (GeneratorContext::new(settings, writer), buffer)
+}

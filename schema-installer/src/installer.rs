@@ -105,6 +105,7 @@ impl SchemaInstaller {
             emit_postgres_extensions: true,
             extension_check_user: None,
             target_sqlserver_version: 0,
+            index_foreign_keys: config.index_foreign_keys,
         };
 
         config.database_type.generate(generate_options);

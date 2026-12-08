@@ -16,6 +16,7 @@ pub struct SqlGeneratorSettings {
     emit_postgres_extensions: bool,
     extension_check_user: Option<String>,
     target_sqlserver_version: u32,
+    index_foreign_keys: bool,
 }
 
 impl SqlGeneratorSettings {
@@ -31,6 +32,7 @@ impl SqlGeneratorSettings {
             emit_postgres_extensions: options.emit_postgres_extensions,
             extension_check_user: options.extension_check_user.clone(),
             target_sqlserver_version: options.target_sqlserver_version,
+            index_foreign_keys: options.index_foreign_keys,
         }
     }
 
@@ -72,6 +74,10 @@ impl SqlGeneratorSettings {
 
     pub fn target_sqlserver_version(&self) -> u32 {
         self.target_sqlserver_version
+    }
+
+    pub fn index_foreign_keys(&self) -> bool {
+        self.index_foreign_keys
     }
 }
 

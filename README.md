@@ -56,7 +56,7 @@ Options:
 - `--foreign-key-mode`: `none`, `relations`, or `triggers`
 - `--boolean-mode`: `native`, `yesno`, or `yn` (default: the schema file's `booleanMode` attribute)
 - `--output-mode`: `all`, `indexes-only`, or `triggers-only`
-- `--postgresql-version`: target PostgreSQL major version (e.g. `17`, `18`); affects the UUID default function and whether `pgcrypto` is emitted
+- `--postgresql-version`: target PostgreSQL major version (e.g. `17`, `18`); controls whether a `uuidv7()` polyfill is emitted (versions below 18)
 - `--sqlserver-version`: target SQL Server product year (e.g. `2022`, `2025`); affects the `json` column type
 - `--no-postgres-extensions`: skip the PostgreSQL `create extension` block (`citext`, `btree_gist`)
 - `--extension-check-user`: Postgres role checked for superuser privilege in that block (default `CURRENT_USER`)

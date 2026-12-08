@@ -264,6 +264,19 @@ impl DatabaseModel {
         schema.get_table_mut_checked(table_name)
     }
 
+    /// Adds the indexes [`Table::foreign_key_indexes`] calls for to every table, so the
+    /// create path and a schema diff both see them as ordinary indexes. Run it on *both*
+    /// models before diffing, or the migration would drop (or add) every one of them.
+    pub fn add_foreign_key_indexes(&mut self) {
+        for schema in self.schemas.iter_mut() {
+            for table in schema.tables_mut() {
+                for index in table.foreign_key_indexes() {
+                    table.add_index(index);
+                }
+            }
+        }
+    }
+
     pub fn sort_tables_by_name(&mut self) {
         for schema in self.schemas.iter_mut() {
             schema.sort_tables_by_name();
@@ -499,5 +512,34 @@ mod tests {
                 .find_table_by_qualified_name_checked("a.b.c")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn add_foreign_key_indexes_indexes_each_referencing_column_once_and_is_idempotent() {
+        let parent = TableBuilder::new(None::<&str>, "parent").build();
+        let child = TableBuilder::new(None::<&str>, "child")
+            .add_relation(Relation::new(
+                "parent",
+                "id",
+                "child",
+                "parent_id",
+                RelationType::Cascade,
+                false,
+            ))
+            .build();
+        let schema = SchemaBuilder::new(None::<&str>)
+            .add_table(parent)
+            .add_table(child)
+            .build();
+        let mut model =
+            DatabaseModel::new(BooleanMode::Native, ForeignKeyMode::Relations, vec![schema]);
+
+        model.add_foreign_key_indexes();
+        model.add_foreign_key_indexes();
+
+        let child = model.find_table(None, "child");
+        assert_eq!(child.indexes().len(), 1);
+        assert_eq!(child.indexes()[0].columns_as_string(), "parent_id");
+        assert!(model.find_table(None, "parent").indexes().is_empty());
     }
 }

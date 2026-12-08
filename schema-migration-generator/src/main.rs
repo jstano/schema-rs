@@ -75,6 +75,16 @@ fn run() -> Result<(), String> {
                 .help("Target SQL Server product year (e.g. 2022, 2025); affects the json column type"),
         )
         .arg(
+            Arg::new("index-foreign-keys")
+                .long("index-foreign-keys")
+                .action(ArgAction::SetTrue)
+                .help(
+                    "Treat an index on each foreign key's referencing columns (unless a key or \
+                     index already leads with them) as part of both schemas, matching \
+                     'schema-sql-generator --index-foreign-keys'",
+                ),
+        )
+        .arg(
             Arg::new("auto-generate-name")
                 .long("auto-generate-name")
                 .action(ArgAction::SetTrue)
@@ -130,8 +140,13 @@ fn run() -> Result<(), String> {
     };
 
     let database_type = parse_database_type(database_type_str)?;
-    let old_model = load_schema(&old_label, old_contents)?;
-    let new_model = load_schema(&new_label, new_contents)?;
+    let mut old_model = load_schema(&old_label, old_contents)?;
+    let mut new_model = load_schema(&new_label, new_contents)?;
+    // Both sides, or the diff would add (or drop) every foreign key index.
+    if arguments.get_flag("index-foreign-keys") {
+        old_model.add_foreign_key_indexes();
+        new_model.add_foreign_key_indexes();
+    }
 
     let change_set = diff_models(&old_model, &new_model);
 
