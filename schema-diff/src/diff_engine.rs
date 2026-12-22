@@ -304,17 +304,22 @@ fn constraints_equal(a: &Constraint, b: &Constraint) -> bool {
 
 fn diff_drop_relations(old: &Schema, new: &Schema, cs: &mut ChangeSet) {
     for old_table in old.tables() {
-        if let Some(new_table) = new.get_optional_table(old_table.name()) {
-            // Ordinal is the relation's 1-based position in the table's relation list,
-            // matching the create path's `fk_<table><n>` numbering, so the migration
-            // generator can reproduce the exact name of the constraint it's dropping.
-            for (index, old_rel) in old_table.relations().iter().enumerate() {
-                if !relation_exists_in(old_rel, new_table.relations()) {
-                    cs.add_change(SchemaChange::DropRelation {
-                        relation: old_rel.clone(),
-                        ordinal: index + 1,
-                    });
-                }
+        // A dropped table loses all its relations first: otherwise dropping the table it
+        // references fails whenever that one happens to be dropped before it.
+        let kept_relations: &[Relation] = new
+            .get_optional_table(old_table.name())
+            .map(|t| t.relations())
+            .unwrap_or(&[]);
+
+        // Ordinal is the relation's 1-based position in the table's relation list,
+        // matching the create path's `fk_<table><n>` numbering, so the migration
+        // generator can reproduce the exact name of the constraint it's dropping.
+        for (index, old_rel) in old_table.relations().iter().enumerate() {
+            if !relation_exists_in(old_rel, kept_relations) {
+                cs.add_change(SchemaChange::DropRelation {
+                    relation: old_rel.clone(),
+                    ordinal: index + 1,
+                });
             }
         }
     }

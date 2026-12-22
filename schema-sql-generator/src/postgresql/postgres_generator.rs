@@ -74,19 +74,35 @@ impl PostgresGenerator {
 
     fn create_extensions(&self) {
         let separator = self.context.settings().statement_separator().to_string();
-        let check_user = match self.context.settings().extension_check_user() {
-            Some(user) => format!("'{}'", escape_sql_literal(user)),
-            None => "CURRENT_USER".to_string(),
-        };
+        let check_user = self
+            .context
+            .settings()
+            .extension_check_user()
+            .map(|user| format!("'{}'", escape_sql_literal(user)));
         self.context.with_writer(|writer| {
+            let notice = "      raise notice 'Could not create extensions, user % does not have permission.', current_user;";
             sql_println!(writer, "do $$");
             sql_println!(writer, "begin");
-            sql_println!(writer, "   if (select usesuper from pg_user where usename = {}) then", check_user);
-            sql_println!(writer, "      create extension if not exists \"citext\";");
-            sql_println!(writer, "      create extension if not exists \"btree_gist\";");
-            sql_println!(writer, "   else");
-            sql_println!(writer, "      raise notice 'Could not create extensions, user % does not have permission.', current_user;");
-            sql_println!(writer, "   end if;");
+            match check_user {
+                // Both are "trusted" extensions from PostgreSQL 13, so a database owner can
+                // create them; only attempting it tells whether this user can.
+                None => {
+                    sql_println!(writer, "   begin");
+                    sql_println!(writer, "      create extension if not exists \"citext\";");
+                    sql_println!(writer, "      create extension if not exists \"btree_gist\";");
+                    sql_println!(writer, "   exception when insufficient_privilege then");
+                    sql_println!(writer, "{}", notice);
+                    sql_println!(writer, "   end;");
+                }
+                Some(user) => {
+                    sql_println!(writer, "   if (select usesuper from pg_user where usename = {}) then", user);
+                    sql_println!(writer, "      create extension if not exists \"citext\";");
+                    sql_println!(writer, "      create extension if not exists \"btree_gist\";");
+                    sql_println!(writer, "   else");
+                    sql_println!(writer, "{}", notice);
+                    sql_println!(writer, "   end if;");
+                }
+            }
             sql_println!(writer, "end;");
             sql_println!(writer, "$${}", separator);
             sql_println!(writer, "");
@@ -430,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn output_header_checks_current_user_by_default() {
+    fn output_header_attempts_extensions_and_tolerates_a_lack_of_privilege() {
         let schema = SchemaBuilder::new(None::<&str>).build();
         let model =
             DatabaseModel::new(BooleanMode::Native, ForeignKeyMode::Relations, vec![schema]);
@@ -440,7 +456,11 @@ mod tests {
         generator.output_header();
 
         let output = buffer.contents();
-        assert!(output.contains("where usename = CURRENT_USER"));
+        assert!(output.contains("exception when insufficient_privilege then"));
+        assert!(
+            !output.contains("usesuper"),
+            "should not require a superuser by default"
+        );
     }
 
     #[test]

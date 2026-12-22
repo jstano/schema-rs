@@ -144,7 +144,7 @@ impl SqlServerTriggerGenerator {
                             sql_println!(writer, "   begin");
                             sql_println!(
                                 writer,
-                                "      select @msg = 'The {} ' + (select top 1 convert(varchar, {}) from deleted where {} in (select {} from {})) + ' cannot be deleted. It is being used by a row in the {} table.'",
+                                "      select @msg = 'The {} ' + (select top 1 convert(varchar(100), {}) from deleted where {} in (select {} from {})) + ' cannot be deleted. It is being used by a row in the {} table.'",
                                 fully_qualified_table,
                                 relation.to_column_name(),
                                 relation.to_column_name(),

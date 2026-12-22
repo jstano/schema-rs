@@ -218,6 +218,8 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                 SchemaChange::AddRelation { relation, .. } => {
                     write_add_relation(writer, relation)?;
                 }
+                SchemaChange::DropRelation { relation, .. }
+                    if is_dropped(change_set, relation.from_table_name()) => {}
                 SchemaChange::DropRelation { relation, .. } => {
                     let from_columns = relation
                         .column_pairs()
@@ -542,6 +544,12 @@ fn write_drop_key(
     }
     writeln!(writer)?;
     Ok(())
+}
+
+fn is_dropped(change_set: &ChangeSet, name: &str) -> bool {
+    change_set.changes().iter().any(|change| {
+        matches!(change, SchemaChange::DropTable { table_name } if table_name.eq_ignore_ascii_case(name))
+    })
 }
 
 fn write_add_relation(

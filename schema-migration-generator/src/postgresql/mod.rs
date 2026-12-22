@@ -317,7 +317,7 @@ impl MigrationGenerator for PostgresqlMigrationGenerator {
                     );
                     writeln!(
                         writer,
-                        "alter table {} drop constraint if exists {};",
+                        "alter table if exists {} drop constraint if exists {};",
                         relation.from_table_name(),
                         fk_name
                     )?;
