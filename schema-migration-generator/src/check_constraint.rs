@@ -10,7 +10,7 @@ const CK_PREFIX: &str = "ck_";
 /// naming) - kept in sync so a migration-generated constraint matches what a fresh install
 /// would produce.
 pub fn constraint_name(table_name: &str, column_name: &str) -> String {
-    hashed_constraint_name(CK_PREFIX, table_name, column_name)
+    hashed_constraint_name(CK_PREFIX, crate::qualify::bare(table_name), column_name)
 }
 
 /// The full `check(...)` clause the real `CREATE TABLE` generator would attach to this

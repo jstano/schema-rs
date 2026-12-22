@@ -1,9 +1,7 @@
 use chrono::Utc;
 use clap::{Arg, ArgAction, Command};
-use schema_diff::{ChangeSet, SchemaDiffEngine};
-use schema_model::builder::SchemaBuilder;
+use schema_diff::SchemaDiffEngine;
 use schema_model::model::database_model::DatabaseModel;
-use schema_model::model::schema::Schema;
 use schema_model::model::types::DatabaseType;
 use schema_parser::parse_database_xml;
 use std::fs;
@@ -148,7 +146,7 @@ fn run() -> Result<(), String> {
         new_model.add_foreign_key_indexes();
     }
 
-    let change_set = diff_models(&old_model, &new_model);
+    let change_set = SchemaDiffEngine::diff_models(&old_model, &new_model);
 
     let target_postgres_version = parse_version(&arguments, "postgresql-version")?;
     let target_sqlserver_version = parse_version(&arguments, "sqlserver-version")?;
@@ -271,39 +269,6 @@ fn load_schema(source: &str, contents: String) -> Result<DatabaseModel, String> 
     }
 
     Ok(database_model)
-}
-
-fn diff_models(old_model: &DatabaseModel, new_model: &DatabaseModel) -> ChangeSet {
-    let mut change_set = ChangeSet::new();
-
-    let mut schema_names: Vec<Option<&str>> = old_model
-        .schemas()
-        .iter()
-        .map(Schema::schema_name)
-        .collect();
-    for name in new_model.schemas().iter().map(Schema::schema_name) {
-        if !schema_names.contains(&name) {
-            schema_names.push(name);
-        }
-    }
-
-    for schema_name in schema_names {
-        let empty_schema = SchemaBuilder::new(schema_name).build();
-        let old_schema = find_schema(old_model, schema_name).unwrap_or(&empty_schema);
-        let new_schema = find_schema(new_model, schema_name).unwrap_or(&empty_schema);
-        for change in SchemaDiffEngine::diff(old_schema, new_schema).changes() {
-            change_set.add_change(change.clone());
-        }
-    }
-
-    change_set
-}
-
-fn find_schema<'a>(model: &'a DatabaseModel, schema_name: Option<&str>) -> Option<&'a Schema> {
-    model
-        .schemas()
-        .iter()
-        .find(|s| s.schema_name() == schema_name)
 }
 
 #[cfg(test)]

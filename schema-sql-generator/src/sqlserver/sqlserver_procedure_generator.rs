@@ -1,6 +1,5 @@
 use crate::common::generator_context::GeneratorContext;
 use crate::common::procedure_generator::{DefaultProcedureGenerator, ProcedureGenerator};
-use crate::common::sql_string::escape_sql_literal;
 use crate::common::sql_writer::SqlWriter;
 use schema_model::model::procedure::Procedure;
 
@@ -38,14 +37,14 @@ impl ProcedureGenerator for SqlServerProcedureGenerator {
             Some(s) => s,
             None => "dbo",
         };
-        let fully_qualified_name = format!("{}.{}", schema_name, procedure_name);
-
-        writer.println(format!(
-            "if exists (select * from dbo.sysobjects where id = object_id(N'[{}].[{}]') and objectproperty(id, N'IsProcedure') = 1)",
-            escape_sql_literal(schema_name),
-            escape_sql_literal(procedure_name)
-        ).as_str());
-        writer.print(format!("drop procedure {}", fully_qualified_name).as_str());
+        writer.print(
+            format!(
+                "drop procedure if exists [{}].[{}]",
+                schema_name.replace(']', "]]"),
+                procedure_name.replace(']', "]]")
+            )
+            .as_str(),
+        );
         writer.println(statement_separator);
         writer.print(procedure.sql());
         writer.println(statement_separator);
@@ -114,13 +113,12 @@ mod tests {
         generator.output_procedures();
 
         let output = buffer.contents();
-        assert!(output.contains("if exists (select * from dbo.sysobjects where id = object_id(N'[dbo].[mssql_proc]') and objectproperty(id, N'IsProcedure') = 1)"));
-        assert!(output.contains("drop procedure dbo.mssql_proc"));
+        assert!(output.contains("drop procedure if exists [dbo].[mssql_proc]"));
         assert!(output.contains("create procedure dbo.mssql_proc as begin return 1 end"));
     }
 
     #[test]
-    fn output_procedure_escapes_single_quote_in_procedure_name() {
+    fn output_procedure_quotes_procedure_name() {
         let schema = SchemaBuilder::new(None::<&str>).build();
         let model =
             DatabaseModel::new(BooleanMode::Native, ForeignKeyMode::Relations, vec![schema]);
@@ -138,6 +136,6 @@ mod tests {
         });
 
         let output = buffer.contents();
-        assert!(output.contains("object_id(N'[dbo].[o''brien]')"));
+        assert!(output.contains("drop procedure if exists [dbo].[o'brien]"));
     }
 }

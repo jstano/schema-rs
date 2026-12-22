@@ -66,6 +66,7 @@ async fn connect() -> (
         Ok(cs) => (None, cs),
         Err(_) => {
             let mssql = MssqlServer::default()
+                .with_accept_eula()
                 .start()
                 .await
                 .expect("mssql container should start");

@@ -14,6 +14,21 @@ use schema_model::model::view::View;
 
 #[derive(Debug, Clone)]
 pub enum SchemaChange {
+    AddSchema {
+        schema_name: String,
+    },
+    /// Only a key's `compress` setting changed, which needs no drop and re-create.
+    ModifyKeyCompression {
+        table_name: String,
+        key: Key,
+        /// See `AddKey::ordinal`.
+        ordinal: usize,
+    },
+    /// The table's generated triggers are out of date for a reason other than a change to
+    /// its custom triggers, such as a changed aggregation.
+    RegenerateTriggers {
+        table_name: String,
+    },
     AddTable {
         table: Table,
     },

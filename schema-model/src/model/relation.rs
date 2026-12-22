@@ -57,6 +57,15 @@ impl Relation {
         })
     }
 
+    /// This relation with the referencing table named `from_table_name`, e.g. to
+    /// schema-qualify it.
+    pub fn with_from_table_name(&self, from_table_name: impl Into<String>) -> Self {
+        Self {
+            from_table_name: from_table_name.into(),
+            ..self.clone()
+        }
+    }
+
     pub fn to_table_name(&self) -> &str {
         &self.to_table_name
     }

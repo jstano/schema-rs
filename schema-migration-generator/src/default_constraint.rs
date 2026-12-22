@@ -8,5 +8,5 @@ const DF_PREFIX: &str = "df_";
 /// constraint matches what a fresh install would produce, and so `DropColumn` can target it by
 /// a computed name rather than inspecting the live database.
 pub fn constraint_name(table_name: &str, column_name: &str) -> String {
-    hashed_constraint_name(DF_PREFIX, table_name, column_name)
+    hashed_constraint_name(DF_PREFIX, crate::qualify::bare(table_name), column_name)
 }

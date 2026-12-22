@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::io::Write;
 use std::rc::Rc;
 
@@ -10,22 +9,25 @@ use schema_model::model::database_model::DatabaseModel;
 use schema_model::model::key::Key;
 use schema_model::model::relation::Relation;
 use schema_model::model::table::Table;
-use schema_model::model::types::{BooleanMode, DatabaseType, KeyType, RelationType};
+use schema_model::model::types::{
+    BooleanMode, DatabaseType, ForeignKeyMode, KeyType, RelationType,
+};
 use schema_model::model::view::View;
 use schema_model::naming::{foreign_key_name, index_name, primary_key_name, unique_key_name};
 use schema_sql_generator::common::column_type_generator::ColumnTypeGenerator;
 use schema_sql_generator::common::generator_context::{BufferSink, GeneratorContext};
 use schema_sql_generator::common::sql_string::escape_sql_literal;
 use schema_sql_generator::common::table_generator::TableGenerator;
-use schema_sql_generator::common::trigger_generator::TriggerGenerator;
 use schema_sql_generator::postgresql::postgres_column_type_generator::PostgresColumnTypeGenerator;
 use schema_sql_generator::postgresql::postgres_table_generator::PostgresTableGenerator;
 use schema_sql_generator::postgresql::postgres_trigger_generator::PostgresTriggerGenerator;
-use schema_sql_generator::postgresql::postgres_util::to_snake_case;
+use schema_sql_generator::postgresql::postgres_util::{qualified_enum_type_name, to_snake_case};
 
 use crate::check_constraint;
 use crate::error::MigrationGeneratorError;
 use crate::migration_generator::MigrationGenerator;
+use crate::qualify::{bare, qualified, qualify_change_set, sibling, view_applies};
+use crate::triggers::regenerate_triggers;
 
 #[derive(Default)]
 pub struct PostgresqlMigrationGenerator {
@@ -71,9 +73,10 @@ impl MigrationGenerator for PostgresqlMigrationGenerator {
             );
         let table_generator = PostgresTableGenerator::new(table_context);
         let dummy_table = TableBuilder::new(None::<&str>, "_").build();
-        let mut triggers_regenerated: HashSet<String> = HashSet::new();
+        let mut trigger_tables: Vec<String> = Vec::new();
 
-        for change in change_set.changes() {
+        let change_set = qualify_change_set(change_set, DatabaseType::Postgresql);
+        for (schema, change) in change_set.entries() {
             match change {
                 SchemaChange::AddTable { table } => {
                     write_add_table(&table_generator, &table_buffer, table, writer)?;
@@ -307,12 +310,22 @@ impl MigrationGenerator for PostgresqlMigrationGenerator {
                 }
                 SchemaChange::DropConstraint { .. } => {}
                 SchemaChange::AddRelation { relation, ordinal } => {
-                    write_add_relation(writer, relation, *ordinal)?;
+                    if database_model.foreign_key_mode() == ForeignKeyMode::Relations {
+                        write_add_relation(writer, relation, *ordinal)?;
+                    }
+                    if database_model.foreign_key_mode() == ForeignKeyMode::Triggers {
+                        trigger_tables.push(relation.from_table_name().to_string());
+                        trigger_tables.push(relation.to_table_name().to_string());
+                    }
                 }
                 SchemaChange::DropRelation { relation, ordinal } => {
+                    if database_model.foreign_key_mode() == ForeignKeyMode::Triggers {
+                        trigger_tables.push(relation.from_table_name().to_string());
+                        trigger_tables.push(relation.to_table_name().to_string());
+                    }
                     let fk_name = foreign_key_name(
                         DatabaseType::Postgresql,
-                        relation.from_table_name(),
+                        bare(relation.from_table_name()),
                         *ordinal,
                     );
                     writeln!(
@@ -324,10 +337,10 @@ impl MigrationGenerator for PostgresqlMigrationGenerator {
                     writeln!(writer)?;
                 }
                 SchemaChange::AddView { view }
-                    if view.database_type().is_none()
-                        || view.database_type() == Some(DatabaseType::Postgresql) =>
+                    if view_applies(database_model, view, DatabaseType::Postgresql) =>
                 {
-                    writeln!(writer, "create or replace view {} as", view.name())?;
+                    let name = qualified(view.schema_name(), view.name(), DatabaseType::Postgresql);
+                    writeln!(writer, "create or replace view {} as", name)?;
                     writeln!(writer, "{};", view.sql())?;
                     writeln!(writer)?;
                 }
@@ -342,11 +355,19 @@ impl MigrationGenerator for PostgresqlMigrationGenerator {
                     writeln!(writer)?;
                 }
                 SchemaChange::DropView { .. } => {}
+                SchemaChange::AddSchema { schema_name } => {
+                    if !schema_name.eq_ignore_ascii_case("public") {
+                        writeln!(writer, "create schema if not exists {};", schema_name)?;
+                        writeln!(writer)?;
+                    }
+                }
+                // PostgreSQL has no index compression.
+                SchemaChange::ModifyKeyCompression { .. } => {}
                 SchemaChange::AddEnumType { enum_type } => {
-                    write_add_enum_type(writer, enum_type)?;
+                    write_add_enum_type(writer, schema, enum_type)?;
                 }
                 SchemaChange::DropEnumType { enum_type_name } => {
-                    let name = to_snake_case(enum_type_name);
+                    let name = qualified_enum_type_name(schema, enum_type_name);
                     writeln!(writer, "drop type if exists {};", name)?;
                     writeln!(writer)?;
                 }
@@ -354,7 +375,7 @@ impl MigrationGenerator for PostgresqlMigrationGenerator {
                     old_enum_type,
                     new_enum_type,
                 } => {
-                    write_modify_enum_type(writer, old_enum_type, new_enum_type)?;
+                    write_modify_enum_type(writer, schema, old_enum_type, new_enum_type)?;
                 }
                 SchemaChange::AddFunction { function }
                     if function.database_type() == DatabaseType::Postgresql =>
@@ -417,31 +438,18 @@ impl MigrationGenerator for PostgresqlMigrationGenerator {
                 SchemaChange::AddTrigger {
                     table_name,
                     trigger,
-                } if trigger.database_type() == DatabaseType::Postgresql => {
-                    regenerate_triggers(
-                        &trigger_generator,
-                        &trigger_buffer,
-                        database_model,
-                        table_name,
-                        &mut triggers_regenerated,
-                        &mut *writer,
-                    )?;
                 }
-                SchemaChange::AddTrigger { .. } => {}
-                SchemaChange::DropTrigger {
+                | SchemaChange::DropTrigger {
                     table_name,
                     trigger,
-                } if trigger.database_type() == DatabaseType::Postgresql => {
-                    regenerate_triggers(
-                        &trigger_generator,
-                        &trigger_buffer,
-                        database_model,
-                        table_name,
-                        &mut triggers_regenerated,
-                        &mut *writer,
-                    )?;
+                } => {
+                    if trigger.database_type() == DatabaseType::Postgresql {
+                        trigger_tables.push(table_name.clone());
+                    }
                 }
-                SchemaChange::DropTrigger { .. } => {}
+                SchemaChange::RegenerateTriggers { table_name } => {
+                    trigger_tables.push(table_name.clone());
+                }
                 SchemaChange::AddInitialData { initial_data, .. }
                     if initial_data.database_type().is_none()
                         || initial_data.database_type() == Some(DatabaseType::Postgresql) =>
@@ -464,6 +472,14 @@ impl MigrationGenerator for PostgresqlMigrationGenerator {
                 SchemaChange::DropInitialData { .. } => {}
             }
         }
+        regenerate_triggers(
+            &trigger_generator,
+            &trigger_buffer,
+            database_model,
+            DatabaseType::Postgresql,
+            &trigger_tables,
+            writer,
+        )?;
 
         Ok(())
     }
@@ -488,6 +504,7 @@ fn dependent_views(
         .schemas()
         .iter()
         .flat_map(|schema| schema.views(DatabaseType::Postgresql))
+        .filter(|view| view_applies(database_model, view, DatabaseType::Postgresql))
         .collect();
     let mut selected = vec![false; all.len()];
     for (i, view) in all.iter().enumerate() {
@@ -595,42 +612,17 @@ fn write_add_table(
     Ok(())
 }
 
-/// The Postgres full-schema generator writes trigger SQL through `GeneratorContext`'s own
-/// internal buffer (`SqlWriter`), not a `dyn Write` directly - so regenerating a table's
-/// triggers here means asking the generator to render into a dedicated `BufferSink`
-/// (`trigger_buffer`), then draining and copying that text into `writer` right away, so it
-/// lands in the right place relative to the rest of the migration's output. `regenerated`
-/// prevents re-rendering the same table twice when both an `AddTrigger` and a `DropTrigger`
-/// land on it in one run.
-fn regenerate_triggers(
-    trigger_generator: &PostgresTriggerGenerator,
-    trigger_buffer: &schema_sql_generator::common::generator_context::BufferSink,
-    database_model: &DatabaseModel,
-    table_name: &str,
-    regenerated: &mut HashSet<String>,
-    writer: &mut dyn Write,
-) -> Result<(), MigrationGeneratorError> {
-    if !regenerated.insert(table_name.to_string()) {
-        return Ok(());
-    }
-    if let Some(table) = database_model
-        .all_tables()
-        .into_iter()
-        .find(|t| t.name().eq_ignore_ascii_case(table_name))
-    {
-        trigger_generator.output_triggers_for_table(table);
-        write!(writer, "{}", trigger_buffer.take())?;
-    }
-    Ok(())
-}
-
 /// Guarded so re-running the migration after the type already exists is a no-op, matching
 /// `write_guarded_add_constraint`'s `pg_constraint` pattern but against `pg_type`.
 fn write_add_enum_type(
     writer: &mut dyn Write,
+    schema: Option<&str>,
     enum_type: &schema_model::model::enum_type::EnumType,
 ) -> Result<(), MigrationGeneratorError> {
-    let name = to_snake_case(enum_type.name());
+    let name = qualified_enum_type_name(schema, enum_type.name());
+    let in_schema = schema
+        .map(|s| format!(" and typnamespace = '{}'::regnamespace", s))
+        .unwrap_or_default();
     let values = enum_type
         .values()
         .iter()
@@ -642,8 +634,9 @@ fn write_add_enum_type(
     writeln!(writer, "begin")?;
     writeln!(
         writer,
-        "  if not exists (select 1 from pg_type where typname = '{}') then",
-        name
+        "  if not exists (select 1 from pg_type where typname = '{}'{}) then",
+        to_snake_case(enum_type.name()),
+        in_schema
     )?;
     writeln!(writer, "    create type {} as enum ({});", name, values)?;
     writeln!(writer, "  end if;")?;
@@ -660,10 +653,11 @@ fn write_add_enum_type(
 /// statements above it to migrate them first.
 fn write_modify_enum_type(
     writer: &mut dyn Write,
+    schema: Option<&str>,
     old_enum_type: &schema_model::model::enum_type::EnumType,
     new_enum_type: &schema_model::model::enum_type::EnumType,
 ) -> Result<(), MigrationGeneratorError> {
-    let name = to_snake_case(new_enum_type.name());
+    let name = qualified_enum_type_name(schema, new_enum_type.name());
 
     for value in new_enum_type.values() {
         if !old_enum_type
@@ -876,7 +870,7 @@ fn write_add_key(
         .join(", ");
     match key.key_type() {
         KeyType::Primary => {
-            let constraint_name = primary_key_name(DatabaseType::Postgresql, table_name);
+            let constraint_name = primary_key_name(DatabaseType::Postgresql, bare(table_name));
             write_guarded_add_constraint(
                 writer,
                 table_name,
@@ -888,7 +882,8 @@ fn write_add_key(
             )?;
         }
         KeyType::Unique => {
-            let constraint_name = unique_key_name(DatabaseType::Postgresql, table_name, ordinal);
+            let constraint_name =
+                unique_key_name(DatabaseType::Postgresql, bare(table_name), ordinal);
             write_guarded_add_constraint(
                 writer,
                 table_name,
@@ -900,16 +895,20 @@ fn write_add_key(
             )?;
         }
         KeyType::Index => {
-            let idx_name = index_name(DatabaseType::Postgresql, table_name, ordinal);
+            let idx_name = index_name(DatabaseType::Postgresql, bare(table_name), ordinal);
             let unique = if key.is_unique() { "unique " } else { "" };
+            let include = key
+                .include()
+                .map(|columns| format!(" include ({})", columns))
+                .unwrap_or_default();
             let where_clause = key
                 .filter()
                 .map(|f| format!(" where {}", f))
                 .unwrap_or_default();
             writeln!(
                 writer,
-                "create {}index if not exists {} on {} ({}){};",
-                unique, idx_name, table_name, cols, where_clause
+                "create {}index if not exists {} on {} ({}){}{};",
+                unique, idx_name, table_name, cols, include, where_clause
             )?;
             writeln!(writer)?;
         }
@@ -925,7 +924,7 @@ fn write_drop_key(
 ) -> Result<(), MigrationGeneratorError> {
     match key.key_type() {
         KeyType::Primary => {
-            let constraint_name = primary_key_name(DatabaseType::Postgresql, table_name);
+            let constraint_name = primary_key_name(DatabaseType::Postgresql, bare(table_name));
             writeln!(
                 writer,
                 "alter table {} drop constraint if exists {};",
@@ -933,7 +932,8 @@ fn write_drop_key(
             )?;
         }
         KeyType::Unique => {
-            let constraint_name = unique_key_name(DatabaseType::Postgresql, table_name, ordinal);
+            let constraint_name =
+                unique_key_name(DatabaseType::Postgresql, bare(table_name), ordinal);
             writeln!(
                 writer,
                 "alter table {} drop constraint if exists {};",
@@ -941,8 +941,12 @@ fn write_drop_key(
             )?;
         }
         KeyType::Index => {
-            let idx_name = index_name(DatabaseType::Postgresql, table_name, ordinal);
-            writeln!(writer, "drop index if exists {};", idx_name)?;
+            let idx_name = index_name(DatabaseType::Postgresql, bare(table_name), ordinal);
+            writeln!(
+                writer,
+                "drop index if exists {};",
+                sibling(table_name, &idx_name)
+            )?;
         }
     }
     writeln!(writer)?;
@@ -959,7 +963,7 @@ fn write_add_relation(
     }
     let fk_name = foreign_key_name(
         DatabaseType::Postgresql,
-        relation.from_table_name(),
+        bare(relation.from_table_name()),
         ordinal,
     );
     let on_delete = match relation.relation_type() {

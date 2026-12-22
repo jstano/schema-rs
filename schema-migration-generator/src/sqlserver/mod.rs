@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::io::Write;
 use std::rc::Rc;
 
@@ -10,12 +9,14 @@ use schema_model::model::database_model::DatabaseModel;
 use schema_model::model::key::Key;
 use schema_model::model::relation::Relation;
 use schema_model::model::table::Table;
-use schema_model::model::types::{BooleanMode, DatabaseType, KeyType, RelationType};
+use schema_model::model::types::{
+    BooleanMode, DatabaseType, ForeignKeyMode, KeyType, RelationType,
+};
 use schema_model::naming::{foreign_key_name, index_name, primary_key_name, unique_key_name};
 use schema_sql_generator::common::column_type_generator::ColumnTypeGenerator;
 use schema_sql_generator::common::generator_context::{BufferSink, GeneratorContext};
+use schema_sql_generator::common::sql_string::escape_sql_literal;
 use schema_sql_generator::common::table_generator::TableGenerator;
-use schema_sql_generator::common::trigger_generator::TriggerGenerator;
 use schema_sql_generator::sqlserver::sqlserver_column_type_generator::SqlServerColumnTypeGenerator;
 use schema_sql_generator::sqlserver::sqlserver_table_generator::SqlServerTableGenerator;
 use schema_sql_generator::sqlserver::sqlserver_trigger_generator::SqlServerTriggerGenerator;
@@ -24,6 +25,8 @@ use crate::check_constraint;
 use crate::default_constraint;
 use crate::error::MigrationGeneratorError;
 use crate::migration_generator::MigrationGenerator;
+use crate::qualify::{bare, find_table, qualified, qualify_change_set, view_applies};
+use crate::triggers::regenerate_triggers;
 
 #[derive(Default)]
 pub struct SqlServerMigrationGenerator {
@@ -70,19 +73,38 @@ impl MigrationGenerator for SqlServerMigrationGenerator {
             );
         let table_generator = SqlServerTableGenerator::new(table_context);
         let dummy_table = TableBuilder::new(None::<&str>, "_").build();
-        let mut triggers_regenerated: HashSet<String> = HashSet::new();
+        let mut trigger_tables: Vec<String> = Vec::new();
 
         // Keys and foreign keys taken off columns by a run of consecutive `ModifyColumn`s go
         // back on only once the run ends, so an FK spanning two modified columns is never
         // re-added while one side still has its old type.
         let mut pending_keys: Vec<(&Key, usize, &str)> = Vec::new();
-        let mut pending_relations: Vec<(usize, &Relation)> = Vec::new();
+        let mut pending_relations: Vec<(usize, Relation)> = Vec::new();
 
-        for change in change_set.changes() {
+        let change_set = qualify_change_set(change_set, DatabaseType::SqlServer);
+        for (schema, change) in change_set.entries() {
             if !matches!(change, SchemaChange::ModifyColumn { .. }) {
                 write_pending_constraints(writer, &mut pending_keys, &mut pending_relations)?;
             }
             match change {
+                SchemaChange::AddSchema { schema_name } => {
+                    if !schema_name.eq_ignore_ascii_case("dbo")
+                        && !schema_name.eq_ignore_ascii_case("public")
+                    {
+                        write_guarded(
+                            writer,
+                            &format!("schema_id('{}') is null", schema_name),
+                            &format!("exec('create schema {}');", schema_name),
+                        )?;
+                    }
+                }
+                SchemaChange::ModifyKeyCompression {
+                    table_name,
+                    key,
+                    ordinal,
+                } => {
+                    write_modify_key_compression(writer, table_name, key, *ordinal)?;
+                }
                 SchemaChange::AddTable { table } => {
                     write_add_table(&table_generator, &table_buffer, table, writer)?;
                 }
@@ -211,10 +233,7 @@ impl MigrationGenerator for SqlServerMigrationGenerator {
                     // exception for any of these. Find and drop them first, guarded, in
                     // dependency order (a relation can depend on a unique/PK index, so it has
                     // to come off first and go back on last).
-                    let table = database_model
-                        .all_tables()
-                        .into_iter()
-                        .find(|t| t.name().eq_ignore_ascii_case(table_name));
+                    let table = find_table(database_model, table_name);
                     let blocking_keys = table
                         .map(|t| dependent_keys(t, old_column.name()))
                         .unwrap_or_default();
@@ -290,12 +309,16 @@ impl MigrationGenerator for SqlServerMigrationGenerator {
                             pending_keys.push((key, *ordinal, table_name.as_str()));
                         }
                     }
-                    for (ordinal, relation) in &blocking_relations {
-                        if !pending_relations
-                            .iter()
-                            .any(|(_, r)| std::ptr::eq(*r, *relation))
-                        {
-                            pending_relations.push((*ordinal, relation));
+                    let recreate_relations =
+                        database_model.foreign_key_mode() == ForeignKeyMode::Relations;
+                    for (ordinal, relation) in blocking_relations
+                        .into_iter()
+                        .filter(|_| recreate_relations)
+                    {
+                        if !pending_relations.iter().any(|(o, r)| {
+                            *o == ordinal && r.from_table_name() == relation.from_table_name()
+                        }) {
+                            pending_relations.push((ordinal, relation));
                         }
                     }
                 }
@@ -355,16 +378,26 @@ impl MigrationGenerator for SqlServerMigrationGenerator {
                 }
                 SchemaChange::DropConstraint { .. } => {}
                 SchemaChange::AddRelation { relation, ordinal } => {
-                    write_add_relation(writer, relation, *ordinal)?;
+                    if database_model.foreign_key_mode() == ForeignKeyMode::Relations {
+                        write_add_relation(writer, relation, *ordinal)?;
+                    }
+                    if database_model.foreign_key_mode() == ForeignKeyMode::Triggers {
+                        trigger_tables.push(relation.from_table_name().to_string());
+                        trigger_tables.push(relation.to_table_name().to_string());
+                    }
                 }
                 SchemaChange::DropRelation { relation, ordinal } => {
+                    if database_model.foreign_key_mode() == ForeignKeyMode::Triggers {
+                        trigger_tables.push(relation.from_table_name().to_string());
+                        trigger_tables.push(relation.to_table_name().to_string());
+                    }
                     write_drop_relation(writer, relation, *ordinal)?;
                 }
                 SchemaChange::AddView { view }
-                    if view.database_type().is_none()
-                        || view.database_type() == Some(DatabaseType::SqlServer) =>
+                    if view_applies(database_model, view, DatabaseType::SqlServer) =>
                 {
-                    writeln!(writer, "create or alter view {} as", view.name())?;
+                    let name = qualified(view.schema_name(), view.name(), DatabaseType::SqlServer);
+                    writeln!(writer, "create or alter view {} as", name)?;
                     writeln!(writer, "{};", view.sql())?;
                     writeln!(writer, "go")?;
                     writeln!(writer)?;
@@ -392,7 +425,7 @@ impl MigrationGenerator for SqlServerMigrationGenerator {
                 } => {
                     write_removed_enum_value_guards(writer, old_enum_type, new_enum_type)?;
                     for (table_name, column) in
-                        columns_using_enum(database_model, new_enum_type.name())
+                        columns_using_enum(database_model, schema, new_enum_type.name())
                     {
                         write_drop_check_constraint(writer, &table_name, column.name())?;
                         write_add_check_constraint(writer, &context, &table_name, column)?;
@@ -401,9 +434,12 @@ impl MigrationGenerator for SqlServerMigrationGenerator {
                 SchemaChange::AddFunction { function }
                     if function.database_type() == DatabaseType::SqlServer =>
                 {
-                    writeln!(writer, "{}", function.sql())?;
-                    writeln!(writer, "go")?;
-                    writeln!(writer)?;
+                    let name = qualified(
+                        function.schema_name(),
+                        function.name(),
+                        DatabaseType::SqlServer,
+                    );
+                    write_create_if_missing(writer, &name, function.sql())?;
                 }
                 SchemaChange::AddFunction { .. } => {}
                 SchemaChange::DropFunction {
@@ -418,9 +454,12 @@ impl MigrationGenerator for SqlServerMigrationGenerator {
                 SchemaChange::AddProcedure { procedure }
                     if procedure.database_type() == DatabaseType::SqlServer =>
                 {
-                    writeln!(writer, "{}", procedure.sql())?;
-                    writeln!(writer, "go")?;
-                    writeln!(writer)?;
+                    let name = qualified(
+                        procedure.schema_name(),
+                        procedure.name(),
+                        DatabaseType::SqlServer,
+                    );
+                    write_create_if_missing(writer, &name, procedure.sql())?;
                 }
                 SchemaChange::AddProcedure { .. } => {}
                 SchemaChange::DropProcedure {
@@ -454,31 +493,18 @@ impl MigrationGenerator for SqlServerMigrationGenerator {
                 SchemaChange::AddTrigger {
                     table_name,
                     trigger,
-                } if trigger.database_type() == DatabaseType::SqlServer => {
-                    regenerate_triggers(
-                        &trigger_generator,
-                        &trigger_buffer,
-                        database_model,
-                        table_name,
-                        &mut triggers_regenerated,
-                        &mut *writer,
-                    )?;
                 }
-                SchemaChange::AddTrigger { .. } => {}
-                SchemaChange::DropTrigger {
+                | SchemaChange::DropTrigger {
                     table_name,
                     trigger,
-                } if trigger.database_type() == DatabaseType::SqlServer => {
-                    regenerate_triggers(
-                        &trigger_generator,
-                        &trigger_buffer,
-                        database_model,
-                        table_name,
-                        &mut triggers_regenerated,
-                        &mut *writer,
-                    )?;
+                } => {
+                    if trigger.database_type() == DatabaseType::SqlServer {
+                        trigger_tables.push(table_name.clone());
+                    }
                 }
-                SchemaChange::DropTrigger { .. } => {}
+                SchemaChange::RegenerateTriggers { table_name } => {
+                    trigger_tables.push(table_name.clone());
+                }
                 SchemaChange::AddInitialData { initial_data, .. }
                     if initial_data.database_type().is_none()
                         || initial_data.database_type() == Some(DatabaseType::SqlServer) =>
@@ -502,6 +528,14 @@ impl MigrationGenerator for SqlServerMigrationGenerator {
                 SchemaChange::DropInitialData { .. } => {}
             }
         }
+        regenerate_triggers(
+            &trigger_generator,
+            &trigger_buffer,
+            database_model,
+            DatabaseType::SqlServer,
+            &trigger_tables,
+            writer,
+        )?;
         write_pending_constraints(writer, &mut pending_keys, &mut pending_relations)?;
         Ok(())
     }
@@ -512,13 +546,13 @@ impl MigrationGenerator for SqlServerMigrationGenerator {
 fn write_pending_constraints(
     writer: &mut dyn Write,
     keys: &mut Vec<(&Key, usize, &str)>,
-    relations: &mut Vec<(usize, &Relation)>,
+    relations: &mut Vec<(usize, Relation)>,
 ) -> Result<(), MigrationGeneratorError> {
     for (key, ordinal, table_name) in keys.drain(..) {
         write_add_key(writer, table_name, key, ordinal)?;
     }
     for (ordinal, relation) in relations.drain(..) {
-        write_add_relation(writer, relation, ordinal)?;
+        write_add_relation(writer, &relation, ordinal)?;
     }
     Ok(())
 }
@@ -562,12 +596,15 @@ fn dependent_keys<'a>(table: &'a Table, column_name: &str) -> Vec<(&'a Key, usiz
 /// exact name the create path (or `AddRelation`/`DropRelation`) would give it. SQL Server blocks
 /// `ALTER COLUMN` for both roles - the referencing column and the column being referenced - with
 /// no exception, so both need to be found and cycled around a `ModifyColumn`.
-fn dependent_relations<'a>(
-    database_model: &'a DatabaseModel,
+fn dependent_relations(
+    database_model: &DatabaseModel,
     table_name: &str,
     column_name: &str,
-) -> Vec<(usize, &'a Relation)> {
+) -> Vec<(usize, Relation)> {
     let mut found = Vec::new();
+    let Some(table) = find_table(database_model, table_name) else {
+        return found;
+    };
 
     for owning_table in database_model.all_tables() {
         for (index, relation) in owning_table.relations().iter().enumerate() {
@@ -575,20 +612,24 @@ fn dependent_relations<'a>(
                 continue;
             }
             let ordinal = index + 1;
-            let from_matches = owning_table.name().eq_ignore_ascii_case(table_name)
+            let from_matches = std::ptr::eq(owning_table, table)
                 && relation
                     .column_pairs()
                     .iter()
                     .any(|(from, _)| from.eq_ignore_ascii_case(column_name));
-            let to_matches = database_model
-                .find_table_by_qualified_name_checked(relation.to_table_name())
-                .is_some_and(|t| t.name().eq_ignore_ascii_case(table_name))
+            let to_matches = find_table(database_model, relation.to_table_name())
+                .is_some_and(|t| std::ptr::eq(t, table))
                 && relation
                     .column_pairs()
                     .iter()
                     .any(|(_, to)| to.eq_ignore_ascii_case(column_name));
             if from_matches || to_matches {
-                found.push((ordinal, relation));
+                let from = qualified(
+                    owning_table.schema_name(),
+                    owning_table.name(),
+                    DatabaseType::SqlServer,
+                );
+                found.push((ordinal, relation.with_from_table_name(from)));
             }
         }
     }
@@ -602,6 +643,7 @@ fn dependent_relations<'a>(
 /// (...))` rather than a native type (see `DefaultColumnConstraintGenerator::enum_check_constraint_sql`).
 fn columns_using_enum<'a>(
     database_model: &'a DatabaseModel,
+    enum_schema: Option<&str>,
     enum_name: &str,
 ) -> Vec<(String, &'a Column)> {
     database_model
@@ -614,8 +656,16 @@ fn columns_using_enum<'a>(
                 .filter(|c| {
                     c.enum_type()
                         .is_some_and(|t| t.eq_ignore_ascii_case(enum_name))
+                        && database_model
+                            .resolve_enum_type(table.schema_name(), enum_name)
+                            .and_then(|(owner, _)| owner)
+                            == enum_schema
                 })
-                .map(|c| (table.name().to_string(), c))
+                .map(|c| {
+                    let name =
+                        qualified(table.schema_name(), table.name(), DatabaseType::SqlServer);
+                    (name, c)
+                })
         })
         .collect()
 }
@@ -787,8 +837,8 @@ fn write_drop_default_constraint(
     write_guarded(
         writer,
         &format!(
-            "exists (select 1 from sys.default_constraints where name = '{}')",
-            name
+            "exists (select 1 from sys.default_constraints where name = '{}' and parent_object_id = object_id('{}'))",
+            name, table_name
         ),
         &format!("alter table {} drop constraint {};", table_name, name),
     )
@@ -803,8 +853,8 @@ fn write_drop_check_constraint(
     write_guarded(
         writer,
         &format!(
-            "exists (select 1 from sys.check_constraints where name = '{}')",
-            name
+            "exists (select 1 from sys.check_constraints where name = '{}' and parent_object_id = object_id('{}'))",
+            name, table_name
         ),
         &format!("alter table {} drop constraint {};", table_name, name),
     )
@@ -824,8 +874,8 @@ fn write_add_default_constraint(
         write_guarded(
             writer,
             &format!(
-                "not exists (select 1 from sys.default_constraints where name = '{}')",
-                name
+                "not exists (select 1 from sys.default_constraints where name = '{}' and parent_object_id = object_id('{}'))",
+                name, table_name
             ),
             &format!(
                 "alter table {} add constraint {} default {} for {};",
@@ -850,8 +900,8 @@ fn write_add_check_constraint(
         write_guarded(
             writer,
             &format!(
-                "not exists (select 1 from sys.check_constraints where name = '{}')",
-                name
+                "not exists (select 1 from sys.check_constraints where name = '{}' and parent_object_id = object_id('{}'))",
+                name, table_name
             ),
             &format!(
                 "alter table {} add constraint {} {};",
@@ -925,32 +975,33 @@ fn write_add_table(
             index_ordinal += 1;
         }
         let idx_name = index_name(DatabaseType::SqlServer, table.name(), index_ordinal);
-        let unique = if index.is_unique() { "unique " } else { "" };
-        let cols: String = index
-            .columns()
-            .iter()
-            .map(|c| c.name())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let where_clause = index
-            .filter()
-            .map(|f| format!(" where {}", f))
-            .unwrap_or_default();
-        write_guarded(
-            writer,
-            &format!(
-                "not exists (select 1 from sys.indexes where name = '{}')",
-                idx_name
-            ),
-            &format!(
-                "create {}index {} on {} ({}){};",
-                unique, idx_name, qualified_name, cols, where_clause
-            ),
-        )?;
+        write_create_index(writer, &qualified_name, &idx_name, index)?;
     }
 
     table_generator.output_initial_data(table);
     write!(writer, "{}", table_buffer.take())?;
+    Ok(())
+}
+
+/// `create function`/`create procedure` must be alone in their batch, so they are run
+/// through `sp_executesql` to be able to skip one that already exists.
+fn write_create_if_missing(
+    writer: &mut dyn Write,
+    name: &str,
+    sql: &str,
+) -> Result<(), MigrationGeneratorError> {
+    writeln!(
+        writer,
+        "if object_id(N'{}') is null",
+        escape_sql_literal(name)
+    )?;
+    writeln!(
+        writer,
+        "  exec sp_executesql N'{}';",
+        escape_sql_literal(sql)
+    )?;
+    writeln!(writer, "go")?;
+    writeln!(writer)?;
     Ok(())
 }
 
@@ -981,7 +1032,7 @@ fn write_add_key(
         .join(", ");
     match key.key_type() {
         KeyType::Primary => {
-            let constraint_name = primary_key_name(DatabaseType::SqlServer, table_name);
+            let constraint_name = primary_key_name(DatabaseType::SqlServer, bare(table_name));
             write_guarded(
                 writer,
                 &format!(
@@ -989,13 +1040,18 @@ fn write_add_key(
                     constraint_name, table_name
                 ),
                 &format!(
-                    "alter table {} add constraint {} primary key ({});",
-                    table_name, constraint_name, cols
+                    "alter table {} add constraint {} primary key{} ({}){};",
+                    table_name,
+                    constraint_name,
+                    if key.is_cluster() { " clustered" } else { "" },
+                    cols,
+                    compression_clause(key)
                 ),
             )?;
         }
         KeyType::Unique => {
-            let constraint_name = unique_key_name(DatabaseType::SqlServer, table_name, ordinal);
+            let constraint_name =
+                unique_key_name(DatabaseType::SqlServer, bare(table_name), ordinal);
             write_guarded(
                 writer,
                 &format!(
@@ -1003,31 +1059,93 @@ fn write_add_key(
                     constraint_name, table_name
                 ),
                 &format!(
-                    "alter table {} add constraint {} unique ({});",
-                    table_name, constraint_name, cols
+                    "alter table {} add constraint {} unique{} ({}){};",
+                    table_name,
+                    constraint_name,
+                    if key.is_cluster() { " clustered" } else { "" },
+                    cols,
+                    compression_clause(key)
                 ),
             )?;
         }
         KeyType::Index => {
-            let idx_name = index_name(DatabaseType::SqlServer, table_name, ordinal);
-            let unique = if key.is_unique() { "unique " } else { "" };
-            let where_clause = key
-                .filter()
-                .map(|f| format!(" where {}", f))
-                .unwrap_or_default();
-            write_guarded(
-                writer,
-                &format!(
-                    "not exists (select 1 from sys.indexes where name = '{}')",
-                    idx_name
-                ),
-                &format!(
-                    "create {}index {} on {} ({}){};",
-                    unique, idx_name, table_name, cols, where_clause
-                ),
-            )?;
+            let idx_name = index_name(DatabaseType::SqlServer, bare(table_name), ordinal);
+            write_create_index(writer, table_name, &idx_name, key)?;
         }
     }
+    Ok(())
+}
+
+fn write_create_index(
+    writer: &mut dyn Write,
+    table_name: &str,
+    idx_name: &str,
+    key: &Key,
+) -> Result<(), MigrationGeneratorError> {
+    let unique = if key.is_unique() { "unique " } else { "" };
+    let clustered = if key.is_cluster() { "clustered " } else { "" };
+    let cols: String = key
+        .columns()
+        .iter()
+        .map(|c| c.name())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let include = key
+        .include()
+        .map(|columns| format!(" include ({})", columns))
+        .unwrap_or_default();
+    let where_clause = key
+        .filter()
+        .map(|f| format!(" where {}", f))
+        .unwrap_or_default();
+    write_guarded(
+        writer,
+        &format!(
+            "not exists (select 1 from sys.indexes where name = '{}' and object_id = object_id('{}'))",
+            idx_name, table_name
+        ),
+        &format!(
+            "create {}{}index {} on {} ({}){}{}{};",
+            unique,
+            clustered,
+            idx_name,
+            table_name,
+            cols,
+            include,
+            where_clause,
+            compression_clause(key)
+        ),
+    )
+}
+
+fn compression_clause(key: &Key) -> &'static str {
+    if key.is_compress() {
+        " with (data_compression = page)"
+    } else {
+        ""
+    }
+}
+
+fn write_modify_key_compression(
+    writer: &mut dyn Write,
+    table_name: &str,
+    key: &Key,
+    ordinal: usize,
+) -> Result<(), MigrationGeneratorError> {
+    let table = bare(table_name);
+    let name = match key.key_type() {
+        KeyType::Primary => primary_key_name(DatabaseType::SqlServer, table),
+        KeyType::Unique => unique_key_name(DatabaseType::SqlServer, table, ordinal),
+        KeyType::Index => index_name(DatabaseType::SqlServer, table, ordinal),
+    };
+    let compression = if key.is_compress() { "page" } else { "none" };
+    writeln!(
+        writer,
+        "alter index {} on {} rebuild with (data_compression = {});",
+        name, table_name, compression
+    )?;
+    writeln!(writer, "go")?;
+    writeln!(writer)?;
     Ok(())
 }
 
@@ -1039,7 +1157,7 @@ fn write_drop_key(
 ) -> Result<(), MigrationGeneratorError> {
     match key.key_type() {
         KeyType::Primary => {
-            let constraint_name = primary_key_name(DatabaseType::SqlServer, table_name);
+            let constraint_name = primary_key_name(DatabaseType::SqlServer, bare(table_name));
             write_guarded(
                 writer,
                 &format!(
@@ -1053,7 +1171,8 @@ fn write_drop_key(
             )?;
         }
         KeyType::Unique => {
-            let constraint_name = unique_key_name(DatabaseType::SqlServer, table_name, ordinal);
+            let constraint_name =
+                unique_key_name(DatabaseType::SqlServer, bare(table_name), ordinal);
             writeln!(
                 writer,
                 "if exists (select 1 from sys.key_constraints where name = '{}' and parent_object_id = object_id('{}')) alter table {} drop constraint {};",
@@ -1063,11 +1182,11 @@ fn write_drop_key(
             writeln!(writer)?;
         }
         KeyType::Index => {
-            let idx_name = index_name(DatabaseType::SqlServer, table_name, ordinal);
+            let idx_name = index_name(DatabaseType::SqlServer, bare(table_name), ordinal);
             writeln!(
                 writer,
-                "if exists (select 1 from sys.indexes where name = '{}') drop index {} on {};",
-                idx_name, idx_name, table_name
+                "if exists (select 1 from sys.indexes where name = '{}' and object_id = object_id('{}')) drop index {} on {};",
+                idx_name, table_name, idx_name, table_name
             )?;
             writeln!(writer, "go")?;
             writeln!(writer)?;
@@ -1084,12 +1203,17 @@ fn write_drop_relation(
     if !relation.creates_foreign_key_constraint() {
         return Ok(());
     }
-    let fk_name = foreign_key_name(DatabaseType::SqlServer, relation.from_table_name(), ordinal);
+    let fk_name = foreign_key_name(
+        DatabaseType::SqlServer,
+        bare(relation.from_table_name()),
+        ordinal,
+    );
     write_guarded(
         writer,
         &format!(
-            "exists (select 1 from sys.foreign_keys where name = '{}')",
-            fk_name
+            "exists (select 1 from sys.foreign_keys where name = '{}' and parent_object_id = object_id('{}'))",
+            fk_name,
+            relation.from_table_name()
         ),
         &format!(
             "alter table {} drop constraint {};",
@@ -1107,7 +1231,11 @@ fn write_add_relation(
     if !relation.creates_foreign_key_constraint() {
         return Ok(());
     }
-    let fk_name = foreign_key_name(DatabaseType::SqlServer, relation.from_table_name(), ordinal);
+    let fk_name = foreign_key_name(
+        DatabaseType::SqlServer,
+        bare(relation.from_table_name()),
+        ordinal,
+    );
     let on_delete = match relation.relation_type() {
         RelationType::Cascade => " on delete cascade",
         RelationType::SetNull => " on delete set null",
@@ -1129,8 +1257,9 @@ fn write_add_relation(
     write_guarded(
         writer,
         &format!(
-            "not exists (select 1 from sys.foreign_keys where name = '{}')",
-            fk_name
+            "not exists (select 1 from sys.foreign_keys where name = '{}' and parent_object_id = object_id('{}'))",
+            fk_name,
+            relation.from_table_name()
         ),
         &format!(
             "alter table {} add constraint {} foreign key ({}) references {}({}){};",
@@ -1142,31 +1271,6 @@ fn write_add_relation(
             on_delete
         ),
     )?;
-    Ok(())
-}
-
-/// See the identical helper in `postgresql/mod.rs` - same reasoning: the trigger generator
-/// writes through a dedicated `BufferSink`, drained into `writer` right away so it lands in
-/// the right place relative to the rest of the migration's output.
-fn regenerate_triggers(
-    trigger_generator: &SqlServerTriggerGenerator,
-    trigger_buffer: &schema_sql_generator::common::generator_context::BufferSink,
-    database_model: &DatabaseModel,
-    table_name: &str,
-    regenerated: &mut HashSet<String>,
-    writer: &mut dyn Write,
-) -> Result<(), MigrationGeneratorError> {
-    if !regenerated.insert(table_name.to_string()) {
-        return Ok(());
-    }
-    if let Some(table) = database_model
-        .all_tables()
-        .into_iter()
-        .find(|t| t.name().eq_ignore_ascii_case(table_name))
-    {
-        trigger_generator.output_triggers_for_table(table);
-        write!(writer, "{}", trigger_buffer.take())?;
-    }
     Ok(())
 }
 

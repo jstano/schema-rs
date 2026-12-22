@@ -75,9 +75,11 @@ impl GeneratorContext {
         target_version: u32,
     ) -> Self {
         let boolean_mode = database_model.boolean_mode();
+        let foreign_key_mode = database_model.foreign_key_mode();
         let writer = Rc::new(RefCell::new(PrintWriter::new(Box::new(Vec::<u8>::new()))));
         let mut options = GenerateOptions::new(database_model, writer);
         options.boolean_mode = boolean_mode;
+        options.foreign_key_mode = foreign_key_mode;
         apply_target_version(&mut options, database_type, target_version);
         let settings = SqlGeneratorSettings::new(database_type, &options);
         let sql_writer = SqlWriter::new(options.writer.clone());
@@ -103,12 +105,14 @@ impl GeneratorContext {
         target_version: u32,
     ) -> (Self, BufferSink) {
         let boolean_mode = database_model.boolean_mode();
+        let foreign_key_mode = database_model.foreign_key_mode();
         let buffer = BufferSink::new();
         let writer = Rc::new(RefCell::new(PrintWriter::new_auto_flush(Box::new(
             buffer.clone(),
         ))));
         let mut options = GenerateOptions::new(database_model, writer);
         options.boolean_mode = boolean_mode;
+        options.foreign_key_mode = foreign_key_mode;
         apply_target_version(&mut options, database_type, target_version);
         let settings = SqlGeneratorSettings::new(database_type, &options);
         let sql_writer = SqlWriter::new(options.writer.clone());

@@ -1,5 +1,7 @@
+use schema_model::builder::SchemaBuilder;
 use schema_model::model::column::Column;
 use schema_model::model::constraint::Constraint;
+use schema_model::model::database_model::DatabaseModel;
 use schema_model::model::enum_type::EnumType;
 use schema_model::model::function::Function;
 use schema_model::model::initial_data::InitialData;
@@ -8,6 +10,7 @@ use schema_model::model::other_sql::OtherSql;
 use schema_model::model::procedure::Procedure;
 use schema_model::model::relation::Relation;
 use schema_model::model::schema::Schema;
+use schema_model::model::table::Table;
 use schema_model::model::trigger::Trigger;
 use schema_model::model::types::KeyType;
 use schema_model::model::view::View;
@@ -17,45 +20,120 @@ use crate::change_set::ChangeSet;
 
 pub struct SchemaDiffEngine;
 
+type Phase = fn(&Schema, &Schema, &mut ChangeSet);
+
+// Drop phase (order matters: views → relations → keys → constraints → columns → tables), then
+// add phase (tables → columns → modify columns → keys → constraints → relations → views).
+// Enum types/functions/procedures/other_sql are added first - columns and tables may depend on
+// them. Initial data comes late: its rows reference columns/keys that must already exist. Enum
+// drops go last of all: Postgres can't DROP TYPE while a column still uses it, and columns that
+// move off a dropped enum are only retyped by modify_columns.
+const PHASES: &[Phase] = &[
+    diff_drop_views,
+    diff_drop_relations,
+    diff_drop_keys,
+    diff_drop_constraints,
+    diff_drop_columns,
+    diff_drop_tables,
+    diff_drop_triggers,
+    diff_drop_functions,
+    diff_drop_procedures,
+    diff_drop_other_sql,
+    diff_drop_initial_data,
+    diff_add_enum_types,
+    diff_add_functions,
+    diff_add_procedures,
+    diff_add_other_sql,
+    diff_add_tables,
+    diff_add_columns,
+    diff_modify_columns,
+    diff_add_keys,
+    diff_add_constraints,
+    diff_add_relations,
+    diff_add_views,
+    diff_add_triggers,
+    diff_aggregations,
+    diff_add_initial_data,
+    diff_drop_enum_types,
+];
+
 impl SchemaDiffEngine {
     pub fn diff(old: &Schema, new: &Schema) -> ChangeSet {
         let mut change_set = ChangeSet::new();
-
-        // Drop phase (order matters: views → relations → keys → constraints → columns → tables)
-        diff_drop_views(old, new, &mut change_set);
-        diff_drop_relations(old, new, &mut change_set);
-        diff_drop_keys(old, new, &mut change_set);
-        diff_drop_constraints(old, new, &mut change_set);
-        diff_drop_columns(old, new, &mut change_set);
-        diff_drop_tables(old, new, &mut change_set);
-        diff_drop_triggers(old, new, &mut change_set);
-        diff_drop_functions(old, new, &mut change_set);
-        diff_drop_procedures(old, new, &mut change_set);
-        diff_drop_other_sql(old, new, &mut change_set);
-        diff_drop_initial_data(old, new, &mut change_set);
-
-        // Add phase (order matters: tables → columns → modify columns → keys → constraints → relations → views)
-        // Enum types/functions/procedures/other_sql go first - columns and tables may depend on them.
-        // Also detects modified enum types (same name, different value list).
-        diff_add_enum_types(old, new, &mut change_set);
-        diff_add_functions(old, new, &mut change_set);
-        diff_add_procedures(old, new, &mut change_set);
-        diff_add_other_sql(old, new, &mut change_set);
-        diff_add_tables(old, new, &mut change_set);
-        diff_add_columns(old, new, &mut change_set);
-        diff_modify_columns(old, new, &mut change_set);
-        diff_add_keys(old, new, &mut change_set);
-        diff_add_constraints(old, new, &mut change_set);
-        diff_add_relations(old, new, &mut change_set);
-        diff_add_views(old, new, &mut change_set);
-        diff_add_triggers(old, new, &mut change_set);
-        // Last: initial data rows reference columns/keys that must already exist.
-        diff_add_initial_data(old, new, &mut change_set);
-        // Enum drops go last of all: Postgres can't DROP TYPE while a column still uses it, and
-        // columns that move off a dropped enum are only retyped by modify_columns above.
-        diff_drop_enum_types(old, new, &mut change_set);
-
+        run_phases(&[(old, new)], &mut change_set);
         change_set
+    }
+
+    /// Diffs every schema of the two models. Each phase runs across all schemas before the
+    /// next one starts, so that references from one schema to another stay valid.
+    pub fn diff_models(old: &DatabaseModel, new: &DatabaseModel) -> ChangeSet {
+        let mut names: Vec<Option<&str>> = old.schemas().iter().map(Schema::schema_name).collect();
+        let mut added_names = Vec::new();
+        for name in new.schemas().iter().map(Schema::schema_name) {
+            if !names.iter().any(|n| same_schema_name(*n, name)) {
+                names.push(name);
+                added_names.extend(name);
+            }
+        }
+
+        let empty: Vec<Schema> = names
+            .iter()
+            .map(|name| SchemaBuilder::new(*name).build())
+            .collect();
+        let find = |model: &'_ DatabaseModel, name| {
+            model
+                .schemas()
+                .iter()
+                .position(|s| same_schema_name(s.schema_name(), name))
+        };
+        let pairs: Vec<(&Schema, &Schema)> = names
+            .iter()
+            .zip(&empty)
+            .map(|(name, empty)| {
+                (
+                    find(old, *name).map_or(empty, |i| &old.schemas()[i]),
+                    find(new, *name).map_or(empty, |i| &new.schemas()[i]),
+                )
+            })
+            .collect();
+
+        let mut change_set = ChangeSet::new();
+        for name in added_names {
+            change_set.add_change(SchemaChange::AddSchema {
+                schema_name: name.to_string(),
+            });
+        }
+        run_phases(&pairs, &mut change_set);
+        change_set
+    }
+}
+
+fn run_phases(pairs: &[(&Schema, &Schema)], change_set: &mut ChangeSet) {
+    for phase in PHASES {
+        for (old, new) in pairs {
+            change_set.set_schema(new.schema_name());
+            phase(old, new, change_set);
+        }
+    }
+}
+
+fn same_schema_name(a: Option<&str>, b: Option<&str>) -> bool {
+    a.map(str::to_lowercase) == b.map(str::to_lowercase)
+}
+
+/// Aggregations are maintained by generated triggers, so any change to them means new triggers.
+fn diff_aggregations(old: &Schema, new: &Schema, cs: &mut ChangeSet) {
+    for new_table in new.tables() {
+        let old_aggregations = old
+            .get_optional_table(new_table.name())
+            .map(|t| t.aggregations())
+            .unwrap_or(&[]);
+        // `Aggregation` has no `PartialEq`; its debug form covers every field.
+        if format!("{:?}", old_aggregations) != format!("{:?}", new_table.aggregations()) {
+            cs.add_change(SchemaChange::RegenerateTriggers {
+                table_name: new_table.name().to_string(),
+            });
+        }
     }
 }
 
@@ -214,15 +292,7 @@ fn diff_add_keys(old: &Schema, new: &Schema, cs: &mut ChangeSet) {
                 if new_key.key_type() == KeyType::Unique {
                     unique_ordinal += 1;
                 }
-                if !key_exists_in(new_key, old_table.keys())
-                    && !key_exists_in(new_key, old_table.indexes())
-                {
-                    cs.add_change(SchemaChange::AddKey {
-                        table_name: new_table.name().to_string(),
-                        key: new_key.clone(),
-                        ordinal: unique_ordinal,
-                    });
-                }
+                add_or_recompress_key(old_table, new_table, new_key, unique_ordinal, cs);
             }
 
             let mut index_ordinal = 0;
@@ -230,17 +300,40 @@ fn diff_add_keys(old: &Schema, new: &Schema, cs: &mut ChangeSet) {
                 if new_key.is_index() {
                     index_ordinal += 1;
                 }
-                if !key_exists_in(new_key, old_table.keys())
-                    && !key_exists_in(new_key, old_table.indexes())
-                {
-                    cs.add_change(SchemaChange::AddKey {
-                        table_name: new_table.name().to_string(),
-                        key: new_key.clone(),
-                        ordinal: index_ordinal,
-                    });
-                }
+                add_or_recompress_key(old_table, new_table, new_key, index_ordinal, cs);
             }
         }
+    }
+}
+
+fn add_or_recompress_key(
+    old_table: &Table,
+    new_table: &Table,
+    new_key: &Key,
+    ordinal: usize,
+    cs: &mut ChangeSet,
+) {
+    let old_key = old_table
+        .keys()
+        .iter()
+        .chain(old_table.indexes())
+        .find(|k| keys_equal(k, new_key));
+    let table_name = new_table.name().to_string();
+    let key = new_key.clone();
+    match old_key {
+        None => cs.add_change(SchemaChange::AddKey {
+            table_name,
+            key,
+            ordinal,
+        }),
+        Some(old_key) if old_key.is_compress() != new_key.is_compress() => {
+            cs.add_change(SchemaChange::ModifyKeyCompression {
+                table_name,
+                key,
+                ordinal,
+            })
+        }
+        Some(_) => {}
     }
 }
 
@@ -435,7 +528,9 @@ fn views_to_rebuild(old: &Schema, new: &Schema) -> Vec<View> {
             let unchanged = view_exists_in(view, old.all_views());
             if unchanged
                 && !rebuild.iter().any(|r| same_view(r, view))
-                && changed.iter().any(|c| view_reads(view, c))
+                && changed
+                    .iter()
+                    .any(|c| c.name().eq_ignore_ascii_case(view.name()) || view_reads(view, c))
             {
                 rebuild.push(view.clone());
             }

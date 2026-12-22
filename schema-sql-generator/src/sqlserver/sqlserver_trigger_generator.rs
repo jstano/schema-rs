@@ -130,7 +130,7 @@ impl SqlServerTriggerGenerator {
                                 child_table.fully_qualified_table_name(database_type)
                             );
                             sql_println!(writer, "      rollback transaction");
-                            sql_println!(writer, "      raiserror (@msg, 16, 1)");
+                            sql_println!(writer, "      raiserror ('%s', 16, 1, @msg)");
                             sql_println!(writer, "      return");
                             sql_println!(writer, "   end;");
                         } else {
@@ -153,7 +153,7 @@ impl SqlServerTriggerGenerator {
                                 child_table.fully_qualified_table_name(database_type)
                             );
                             sql_println!(writer, "      rollback transaction");
-                            sql_println!(writer, "      raiserror (@msg, 16, 1)");
+                            sql_println!(writer, "      raiserror ('%s', 16, 1, @msg)");
                             sql_println!(writer, "      return");
                             sql_println!(writer, "   end;");
                         }

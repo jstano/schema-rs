@@ -1,6 +1,5 @@
 use crate::common::function_generator::{DefaultFunctionGenerator, FunctionGenerator};
 use crate::common::generator_context::GeneratorContext;
-use crate::common::sql_string::escape_sql_literal;
 use crate::common::sql_writer::SqlWriter;
 use schema_model::model::function::Function;
 
@@ -37,14 +36,15 @@ impl FunctionGenerator for SqlServerFunctionGenerator {
             Some(s) => s,
             None => "dbo",
         };
-        let fully_qualified_name = format!("{}.{}", schema_name, function_name);
-
-        writer.println(format!(
-            "if exists (select * from dbo.sysobjects where id = object_id(N'[{}].[{}]') and objectproperty(id, N'IsScalarFunction') = 1)",
-            escape_sql_literal(schema_name),
-            escape_sql_literal(function_name)
-        ).as_str());
-        writer.print(format!("drop function {}", fully_qualified_name).as_str());
+        // Without a type test, so that it also drops table functions.
+        writer.print(
+            format!(
+                "drop function if exists [{}].[{}]",
+                schema_name.replace(']', "]]"),
+                function_name.replace(']', "]]")
+            )
+            .as_str(),
+        );
         writer.println(statement_separator);
         writer.print(function.sql());
         writer.println(statement_separator);
@@ -79,8 +79,7 @@ mod tests {
         });
 
         let output = buffer.contents();
-        assert!(output.contains("if exists (select * from dbo.sysobjects where id = object_id(N'[dbo].[mssql_fn]') and objectproperty(id, N'IsScalarFunction') = 1)"));
-        assert!(output.contains("drop function dbo.mssql_fn"));
+        assert!(output.contains("drop function if exists [dbo].[mssql_fn]"));
         assert!(
             output.contains("create function dbo.mssql_fn() returns int as begin return 1 end")
         );
@@ -105,13 +104,12 @@ mod tests {
         });
 
         let output = buffer.contents();
-        assert!(output.contains("drop function app.mssql_fn"));
+        assert!(output.contains("drop function if exists [app].[mssql_fn]"));
     }
 
     #[test]
-    fn output_function_escapes_single_quote_in_function_name() {
-        // Regression test: an unescaped embedded quote would break the generated
-        // sysobjects existence-check SQL string literal.
+    fn output_function_quotes_function_name() {
+        // Brackets keep an embedded quote from breaking the statement.
         let schema = SchemaBuilder::new(None::<&str>).build();
         let model =
             DatabaseModel::new(BooleanMode::Native, ForeignKeyMode::Relations, vec![schema]);
@@ -129,7 +127,7 @@ mod tests {
         });
 
         let output = buffer.contents();
-        assert!(output.contains("object_id(N'[dbo].[o''brien]')"));
+        assert!(output.contains("drop function if exists [dbo].[o'brien]"));
     }
 
     #[test]
@@ -156,7 +154,6 @@ mod tests {
         assert!(
             output.contains("create function dbo.mssql_fn() returns int as begin return 1 end")
         );
-        assert!(output.contains("drop function dbo.mssql_fn"));
-        assert!(output.contains("if exists (select * from dbo.sysobjects"));
+        assert!(output.contains("drop function if exists [dbo].[mssql_fn]"));
     }
 }

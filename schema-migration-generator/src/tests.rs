@@ -1303,7 +1303,7 @@ fn sqlserver_drop_column_drops_default_constraint_first() {
     let expected_name = crate::default_constraint::constraint_name("orders", "status");
     assert!(
         sql.contains(&format!(
-            "if exists (select 1 from sys.default_constraints where name = '{}') begin",
+            "if exists (select 1 from sys.default_constraints where name = '{}' and parent_object_id = object_id('orders')) begin",
             expected_name
         )),
         "expected guarded default constraint drop for {} in:\n{}",
@@ -1348,7 +1348,7 @@ fn sqlserver_drop_column_drops_check_constraint_first() {
     let expected_name = crate::check_constraint::constraint_name("orders", "status");
     assert!(
         sql.contains(&format!(
-            "if exists (select 1 from sys.check_constraints where name = '{}') begin",
+            "if exists (select 1 from sys.check_constraints where name = '{}' and parent_object_id = object_id('orders')) begin",
             expected_name
         )),
         "expected guarded check constraint drop for {} in:\n{}",
@@ -1401,7 +1401,7 @@ fn sqlserver_modify_column_drops_old_default_and_check_constraints_before_alteri
     let check_name = crate::check_constraint::constraint_name("orders", "quantity");
     assert!(
         sql.contains(&format!(
-            "if exists (select 1 from sys.default_constraints where name = '{}') begin",
+            "if exists (select 1 from sys.default_constraints where name = '{}' and parent_object_id = object_id('orders')) begin",
             default_name
         )),
         "expected guarded old default constraint drop in:\n{}",
@@ -1409,7 +1409,7 @@ fn sqlserver_modify_column_drops_old_default_and_check_constraints_before_alteri
     );
     assert!(
         sql.contains(&format!(
-            "if exists (select 1 from sys.check_constraints where name = '{}') begin",
+            "if exists (select 1 from sys.check_constraints where name = '{}' and parent_object_id = object_id('orders')) begin",
             check_name
         )),
         "expected guarded old check constraint drop in:\n{}",
@@ -3419,4 +3419,41 @@ mod index_foreign_keys {
             assert!(!sql.contains("index"), "{database_type:?}: {sql}");
         }
     }
+}
+
+#[test]
+fn a_dialect_specific_view_overrides_the_generic_one_of_the_same_name() {
+    let parse = |views: &str| {
+        schema_parser::xml_parser::parse_database_xml(&format!(
+            "<database xmlns=\"http://stano.com/database\">{views}</database>"
+        ))
+        .expect("valid schema")
+    };
+    let specific = "<view name=\"v\" databaseType=\"postgresql\">select 2 as src</view>";
+    let generic = "<view name=\"v\">select 1 as src</view>";
+    let migrate = |old: &str, new: &str| {
+        let new = parse(new);
+        let change_set = schema_diff::SchemaDiffEngine::diff_models(&parse(old), &new);
+        let mut output = Vec::new();
+        create_generator(DatabaseType::Postgresql)
+            .generate(&change_set, &new, &mut output)
+            .unwrap();
+        String::from_utf8(output).unwrap()
+    };
+
+    // In either declaration order.
+    for both in [
+        format!("{generic}{specific}"),
+        format!("{specific}{generic}"),
+    ] {
+        let sql = migrate("", &both);
+        assert!(sql.contains("select 2 as src"), "{sql}");
+        assert!(!sql.contains("select 1 as src"), "{sql}");
+    }
+    // Removing the override brings the generic view back.
+    let sql = migrate(&format!("{generic}{specific}"), generic);
+    assert!(sql.contains("select 1 as src"), "{sql}");
+    // Removing the overridden generic view keeps the override.
+    let sql = migrate(&format!("{generic}{specific}"), specific);
+    assert!(sql.contains("select 2 as src"), "{sql}");
 }

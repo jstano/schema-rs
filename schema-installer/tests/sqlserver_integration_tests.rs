@@ -12,6 +12,7 @@ use testcontainers_modules::mssql_server::MssqlServer;
 #[ignore]
 async fn test_sqlserver_migration_flow() {
     let mssql = MssqlServer::default()
+        .with_accept_eula()
         .start()
         .await
         .expect("mssql container should start");
@@ -54,6 +55,7 @@ async fn test_sqlserver_migration_flow() {
 #[ignore]
 async fn test_sqlserver_validate_detects_checksum_mismatch() {
     let mssql = MssqlServer::default()
+        .with_accept_eula()
         .start()
         .await
         .expect("mssql container should start");
@@ -96,6 +98,7 @@ mod common;
 #[ignore]
 async fn test_sqlserver_repeatable_migrations() {
     let mssql = MssqlServer::default()
+        .with_accept_eula()
         .start()
         .await
         .expect("mssql container should start");

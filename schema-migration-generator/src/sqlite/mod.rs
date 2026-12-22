@@ -9,7 +9,9 @@ use schema_model::model::database_model::DatabaseModel;
 use schema_model::model::key::Key;
 use schema_model::model::relation::Relation;
 use schema_model::model::table::Table;
-use schema_model::model::types::{BooleanMode, DatabaseType, KeyType, RelationType};
+use schema_model::model::types::{
+    BooleanMode, DatabaseType, ForeignKeyMode, KeyType, RelationType,
+};
 use schema_model::naming::{index_name, unique_key_name};
 use schema_sql_generator::common::column_type_generator::ColumnTypeGenerator;
 use schema_sql_generator::common::generator_context::{BufferSink, GeneratorContext};
@@ -20,8 +22,14 @@ use schema_sql_generator::sqlite::sqlite_table_generator::SqliteTableGenerator;
 use crate::check_constraint;
 use crate::error::MigrationGeneratorError;
 use crate::migration_generator::MigrationGenerator;
+use crate::qualify::{bare, qualified, qualify_change_set, view_applies};
 
 pub struct SqliteMigrationGenerator;
+
+/// SQLite has no schemas: the create path names a table `schema_name`.
+fn flat(name: &str) -> String {
+    name.replace('.', "_")
+}
 
 impl MigrationGenerator for SqliteMigrationGenerator {
     fn generate(
@@ -40,16 +48,23 @@ impl MigrationGenerator for SqliteMigrationGenerator {
         let table_generator = SqliteTableGenerator::new(table_context);
         let dummy_table = TableBuilder::new(None::<&str>, "_").build();
 
-        for change in change_set.changes() {
+        let change_set = qualify_change_set(change_set, DatabaseType::Sqlite);
+        for (schema, change) in change_set.entries() {
             match change {
+                // SQLite has no schemas, and no index compression or generated triggers.
+                SchemaChange::AddSchema { .. }
+                | SchemaChange::ModifyKeyCompression { .. }
+                | SchemaChange::RegenerateTriggers { .. } => {}
                 SchemaChange::AddTable { table } => {
                     write_add_table(&table_generator, &table_buffer, table, writer)?;
                 }
                 SchemaChange::DropTable { table_name } => {
+                    let table_name = &flat(table_name);
                     writeln!(writer, "drop table if exists {};", table_name)?;
                     writeln!(writer)?;
                 }
                 SchemaChange::AddColumn { table_name, column } if column.generated().is_some() => {
+                    let table_name = &flat(table_name);
                     // SQLite's `ADD COLUMN` cannot add a STORED generated column (only
                     // VIRTUAL), and the create path emits STORED - so this needs a rebuild.
                     writeln!(
@@ -65,6 +80,7 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                     writeln!(writer)?;
                 }
                 SchemaChange::AddColumn { table_name, column } => {
+                    let table_name = &flat(table_name);
                     let type_sql =
                         format!(" {}", type_generator.column_type_sql(&dummy_table, column));
                     let default_value = default_sql(database_model, column);
@@ -125,6 +141,7 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                     column_name,
                     rename_candidates,
                 } => {
+                    let table_name = &flat(table_name);
                     if !rename_candidates.is_empty() {
                         writeln!(
                             writer,
@@ -155,6 +172,7 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                     old_column: _,
                     new_column,
                 } => {
+                    let table_name = &flat(table_name);
                     writeln!(
                         writer,
                         "-- SQLite does not support modifying column '{}' on table '{}' in-place.",
@@ -185,6 +203,7 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                     table_name,
                     constraint,
                 } if constraint.applies_to(DatabaseType::Sqlite) => {
+                    let table_name = &flat(table_name);
                     writeln!(
                         writer,
                         "-- SQLite does not support adding constraint '{}' to table '{}' in-place.",
@@ -203,6 +222,8 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                     constraint_name,
                     database_type,
                 } if database_type.is_none_or(|d| d == DatabaseType::Sqlite) => {
+                    let table_name = &flat(table_name);
+                    let table_name = &flat(table_name);
                     writeln!(
                         writer,
                         "-- SQLite does not support dropping constraint '{}' from table '{}' in-place.",
@@ -216,10 +237,12 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                 }
                 SchemaChange::DropConstraint { .. } => {}
                 SchemaChange::AddRelation { relation, .. } => {
-                    write_add_relation(writer, relation)?;
+                    if database_model.foreign_key_mode() == ForeignKeyMode::Relations {
+                        write_add_relation(writer, relation)?;
+                    }
                 }
                 SchemaChange::DropRelation { relation, .. }
-                    if is_dropped(change_set, relation.from_table_name()) => {}
+                    if is_dropped(&change_set, relation.from_table_name()) => {}
                 SchemaChange::DropRelation { relation, .. } => {
                     let from_columns = relation
                         .column_pairs()
@@ -230,7 +253,7 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                     writeln!(
                         writer,
                         "-- SQLite does not support dropping foreign key on '{}.({})'.",
-                        relation.from_table_name(),
+                        flat(relation.from_table_name()),
                         from_columns
                     )?;
                     writeln!(
@@ -240,10 +263,10 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                     writeln!(writer)?;
                 }
                 SchemaChange::AddView { view }
-                    if view.database_type().is_none()
-                        || view.database_type() == Some(DatabaseType::Sqlite) =>
+                    if view_applies(database_model, view, DatabaseType::Sqlite) =>
                 {
-                    writeln!(writer, "create view if not exists {} as", view.name())?;
+                    let name = qualified(view.schema_name(), view.name(), DatabaseType::Sqlite);
+                    writeln!(writer, "create view if not exists {} as", flat(&name))?;
                     writeln!(writer, "{};", view.sql())?;
                     writeln!(writer)?;
                 }
@@ -252,7 +275,7 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                     view_name,
                     database_type,
                 } if database_type.is_none() || *database_type == Some(DatabaseType::Sqlite) => {
-                    writeln!(writer, "drop view if exists {};", view_name)?;
+                    writeln!(writer, "drop view if exists {};", flat(view_name))?;
                     writeln!(writer)?;
                 }
                 SchemaChange::DropView { .. } => {}
@@ -260,7 +283,7 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                 // per column) - nothing to do at the type level.
                 SchemaChange::AddEnumType { .. } | SchemaChange::DropEnumType { .. } => {}
                 SchemaChange::ModifyEnumType { new_enum_type, .. } => {
-                    let affected = columns_using_enum(database_model, new_enum_type.name());
+                    let affected = columns_using_enum(database_model, schema, new_enum_type.name());
                     if !affected.is_empty() {
                         writeln!(
                             writer,
@@ -272,7 +295,7 @@ impl MigrationGenerator for SqliteMigrationGenerator {
                             "-- Manually recreate the following tables with the updated value list:"
                         )?;
                         for (table_name, column) in affected {
-                            writeln!(writer, "--   {}.{}", table_name, column.name())?;
+                            writeln!(writer, "--   {}.{}", flat(&table_name), column.name())?;
                         }
                         writeln!(writer)?;
                     }
@@ -401,6 +424,7 @@ fn write_add_table(
 /// `DropConstraint` arms above).
 fn columns_using_enum<'a>(
     database_model: &'a DatabaseModel,
+    enum_schema: Option<&str>,
     enum_name: &str,
 ) -> Vec<(String, &'a Column)> {
     database_model
@@ -413,8 +437,15 @@ fn columns_using_enum<'a>(
                 .filter(|c| {
                     c.enum_type()
                         .is_some_and(|t| t.eq_ignore_ascii_case(enum_name))
+                        && database_model
+                            .resolve_enum_type(table.schema_name(), enum_name)
+                            .and_then(|(owner, _)| owner)
+                            == enum_schema
                 })
-                .map(|c| (table.name().to_string(), c))
+                .map(|c| {
+                    let name = qualified(table.schema_name(), table.name(), DatabaseType::Sqlite);
+                    (name, c)
+                })
         })
         .collect()
 }
@@ -471,6 +502,7 @@ fn write_add_key(
     key: &Key,
     ordinal: usize,
 ) -> Result<(), MigrationGeneratorError> {
+    let table = &flat(table_name);
     let cols: String = key
         .columns()
         .iter()
@@ -490,15 +522,15 @@ fn write_add_key(
             )?;
         }
         KeyType::Unique => {
-            let constraint_name = unique_key_name(DatabaseType::Sqlite, table_name, ordinal);
+            let constraint_name = unique_key_name(DatabaseType::Sqlite, bare(table_name), ordinal);
             writeln!(
                 writer,
                 "create unique index if not exists {} on {} ({});",
-                constraint_name, table_name, cols
+                constraint_name, table, cols
             )?;
         }
         KeyType::Index => {
-            let idx_name = index_name(DatabaseType::Sqlite, table_name, ordinal);
+            let idx_name = index_name(DatabaseType::Sqlite, bare(table_name), ordinal);
             let unique = if key.is_unique() { "unique " } else { "" };
             let where_clause = key
                 .filter()
@@ -507,7 +539,7 @@ fn write_add_key(
             writeln!(
                 writer,
                 "create {}index if not exists {} on {} ({}){};",
-                unique, idx_name, table_name, cols, where_clause
+                unique, idx_name, table, cols, where_clause
             )?;
         }
     }
@@ -534,11 +566,11 @@ fn write_drop_key(
             )?;
         }
         KeyType::Unique => {
-            let constraint_name = unique_key_name(DatabaseType::Sqlite, table_name, ordinal);
+            let constraint_name = unique_key_name(DatabaseType::Sqlite, bare(table_name), ordinal);
             writeln!(writer, "drop index if exists {};", constraint_name)?;
         }
         KeyType::Index => {
-            let idx_name = index_name(DatabaseType::Sqlite, table_name, ordinal);
+            let idx_name = index_name(DatabaseType::Sqlite, bare(table_name), ordinal);
             writeln!(writer, "drop index if exists {};", idx_name)?;
         }
     }
@@ -585,10 +617,10 @@ fn write_add_relation(
         writer,
         "-- Ensure foreign key ({}) references {}({}){} is in the create table statement for '{}'.",
         from_columns,
-        relation.to_table_name(),
+        flat(relation.to_table_name()),
         to_columns,
         on_delete,
-        relation.from_table_name()
+        flat(relation.from_table_name())
     )?;
     writeln!(writer)?;
     Ok(())
