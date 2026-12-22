@@ -13,6 +13,9 @@ use schema_model::model::types::DatabaseType;
 use schema_model::model::view::View;
 
 #[derive(Debug, Clone)]
+// Change sets are small and short-lived, so boxing the model types in the larger variants
+// isn't worth making callers unbox them.
+#[allow(clippy::large_enum_variant)]
 pub enum SchemaChange {
     AddSchema {
         schema_name: String,
